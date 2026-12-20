@@ -1,0 +1,154 @@
+//! Ordered cross-collection writes for a single database and transaction.
+//! No upserts or multi-updates. A missing match is visible in the returned counts.
+import mongo.bson
+import std.strings
+
+pub enum Write {
+	Insert(String, bson.Document)
+	UpdateOne(String, bson.Document, bson.Document)
+}
+
+pub struct BulkResult {
+	pub inserted: I64 = 0
+	pub matched: I64 = 0
+	pub modified: I64 = 0
+}
+
+// 1000 bytes for OP_MSG and session metadata per the bulk write spec,
+// plus room for the fixed command and the ops/nsInfo sequence headers.
+const BULK_OVERHEAD: I64 = 1000 + 128
+
+struct WriteBatch {
+	sequences: String
+	inserts: I64
+	updates: I64
+}
+
+// OP_MSG kind 1. The size includes itself and the NUL-terminated identifier.
+fun Sequence(name: String, bytes: String) -> String {
+	"\x01" + bson.Little32((5 + name.Len() + bytes.Len()) as I32) + name + "\0" + bytes
+}
+
+fun WriteBatchAt(db: String, writes: List[Write], start: I64, server: ServerInfo) -> WriteBatch ! Error {
+	let ops = StringBuilder.New()
+	let ns = StringBuilder.New()
+	let indices: Map[String, I64] = [:]
+	var inserts = 0
+	var count = 0
+	for i in start..writes.Len() {
+		if count >= server.maxBatch { break }
+		let collection = match writes[i] {
+			.Insert(name, _) => name
+			.UpdateOne(name, _, _) => name
+		}
+		if collection.Len() == 0 || collection.IndexOf("\0") >= 0 {
+			return .Err(Failure(.Invalid, "mongo: invalid bulk collection"))
+		}
+		let index = indices.Get(collection) ?? indices.Len()
+		let info = if index == indices.Len() { try EncodeDocument(bson.D().Str("ns", db + "." + collection), server.maxBson) } else { "" }
+		let op = match writes[i] {
+			.Insert(_, doc) => bson.D().Int("insert", index as I32).Doc("document", doc)
+			.UpdateOne(_, filter, update) => bson.D().Int("update", index as I32).Doc("filter", filter).Doc("updateMods", update)
+		}
+		let encoded = try EncodeDocument(op, server.maxBson + 16384)
+		if ns.Len() + ops.Len() + info.Len() + encoded.Len() + BULK_OVERHEAD > server.maxMessage {
+			break
+		}
+		if info.Len() > 0 {
+			ns.Append(info)
+			indices.Set(collection, index)
+		}
+		ops.Append(encoded)
+		if let .Insert(_, _) = writes[i] {
+			inserts += 1
+		}
+		count += 1
+	}
+	if count == 0 {
+		return .Err(Failure(.Invalid, "mongo: bulk operation exceeds server limits"))
+	}
+	.Ok(WriteBatch{
+		sequences: Sequence("ops", ops.Build()) + Sequence("nsInfo", ns.Build())
+		inserts: inserts
+		updates: count - inserts
+	})
+}
+
+fun BulkCounts(reply: bson.Document, batch: WriteBatch, details: List[bson.Value]) -> BulkResult ! Error {
+	let errors = reply.Number("nErrors") ?? -1
+	if errors == 1 && details.Len() == 1 {
+		if let .Object(detail) = details[0] {
+			let index = detail.Number("idx") ?? -1
+			if index >= 0 && index < batch.inserts + batch.updates && detail.Number("code") ?? 0 > 0 {
+				return .Err(ServerError(reply, detail, false))
+			}
+		}
+	}
+	if errors != 0 || details.Len() != 0 { return .Err(Protocol()) }
+	let inserted = reply.Number("nInserted") ?? -1
+	let matched = reply.Number("nMatched") ?? -1
+	let modified = reply.Number("nModified") ?? -1
+	if inserted != batch.inserts || matched < 0 || matched > batch.updates || modified < 0 || modified > matched {
+		return .Err(Protocol())
+	}
+	if reply.Number("nUpserted") ?? -1 != 0 || reply.Number("nDeleted") ?? -1 != 0 {
+		return .Err(Protocol())
+	}
+	.Ok(BulkResult{ inserted: inserted; matched: matched; modified: modified })
+}
+
+def Tx {
+	fun WriteChunk(self, batch: WriteBatch) -> BulkResult ! Error {
+		let cmd = bson.D().Int("bulkWrite", 1).BoolVal("ordered", true).BoolVal("errorsOnly", true)
+		let reply = try self.Send("admin", cmd, batch.sequences)
+		let cursor = reply.Child("cursor") ?? bson.D()
+		let id = cursor.Number("id") ?? {
+			return .Err(Protocol())
+		}
+		let first = cursor.Items("firstBatch") ?? {
+			return .Err(Protocol())
+		}
+		// Ordered + errorsOnly produces at most one entry, even if the
+		// first batch was empty. Never infer success from the top-level ok.
+		if id == 0 { return BulkCounts(reply, batch, first) }
+		if first.Len() != 0 { return .Err(Protocol()) }
+		let more = bson.D().Long("getMore", id).Str("collection", "$cmd.bulkWrite")
+		let next = try self.Send("admin", more, "")
+		let tail = next.Child("cursor") ?? bson.D()
+		if tail.Number("id") ?? -1 != 0 { return .Err(Protocol()) }
+		let details = tail.Items("nextBatch") ?? {
+			return .Err(Protocol())
+		}
+		BulkCounts(reply, batch, details)
+	}
+
+	fun WriteAll(self, writes: List[Write]) -> BulkResult ! Error {
+		if writes.Len() == 0 {
+			return .Err(Failure(.Invalid, "mongo: empty bulk write"))
+		}
+		let conn = self.state.connection
+		var total = BulkResult{}
+		var pos = 0
+		for pos < writes.Len() {
+			let batch = try WriteBatchAt(self.state.database, writes, pos, conn.server)
+			let result = try self.WriteChunk(batch)
+			total.inserted += result.inserted
+			total.matched += result.matched
+			total.modified += result.modified
+			pos += batch.inserts + batch.updates
+		}
+		.Ok(total)
+	}
+
+	/// Submit in order. Like Update, a filter may match zero documents.
+	/// Check the aggregate match count before committing conditional writes.
+
+	pub fun BulkWrite(self, writes: List[Write]) -> BulkResult ! Error {
+		try self.Active()
+		let result = self.WriteAll(writes)
+		if let .Err(e) = result {
+			self.state.failed = .Some(e)
+		}
+		result
+	}
+}

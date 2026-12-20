@@ -1,0 +1,100 @@
+import mongo.bson
+import std.testing
+
+fun Header(size: I32, reply: I32, opcode: I32, flags: I32, section: Bool) -> String {
+	let prefix = bson.Little32(size) + bson.Little32(72) + bson.Little32(reply)
+	prefix + bson.Little32(opcode) + bson.Little32(flags) + (if section { "x" } else { "\0" })
+}
+
+@Test
+fun TestMongoFraming(t: ^testing.Test) {
+	let correct = Header(26, 15, 2013, 0, false)
+	t.Equal(CheckHeader(correct, 15) ?? 0, 5)
+	let bad = ["", correct.Slice(0, 20), Header(-1, 15, 2013, 0, false), Header(25, 15, 2013, 0, false), Header(2147483647, 15, 2013, 0, false), Header(26, 13, 2013, 0, false), Header(26, 15, 2012, 0, false), Header(26, 15, 2013, 2, false), Header(26, 15, 2013, 0, true)]
+	for wire in bad {
+		if let .Ok(_) = CheckHeader(wire, 15) {
+			t.Error("invalid OP_MSG accepted")
+		}
+	}
+	let doc = bson.D().Int("ping", 1).Str("$db", "demo")
+	let packet = Packet(doc, 123, 16384, "") ?? ""
+	t.Equal(bson.Read32(packet, 0) ?? 0, packet.Len())
+	t.Equal(bson.Read32(packet, 4) ?? 0, 123)
+	t.Equal(bson.Read32(packet, 8) ?? 1, 0)
+	t.Equal(bson.Read32(packet, 12) ?? 0, 2013)
+	t.Equal(packet.Slice(21, packet.Len()), bson.Encode(doc) ?? "")
+}
+
+@Test
+fun TestMongoWriteErrors(t: ^testing.Test) {
+	let ok = bson.D().Add("ok", .Double(1.0))
+	let details: List[bson.Value] = [.Object(bson.D().Int("code", 11000))]
+	let errors = ok.Copy().ArrayOf("writeErrors", details)
+	if let .Err(e) = Checked(errors) {
+		t.Assert(e.kind == .Duplicate)
+	} else {
+		t.Error("write error ignored")
+	}
+	let concern = ok.Copy().Doc("writeConcernError", bson.D().Int("code", 64))
+	if let .Err(e) = Checked(concern) {
+		t.Assert(e.kind == .Uncertain)
+	} else {
+		t.Error("lost write concern")
+	}
+	let labels: List[bson.Value] = [.Text("TransientTransactionError")]
+	let conflict = bson.D().Int("ok", 0).Int("code", 112).ArrayOf("errorLabels", labels)
+	if let .Err(e) = Checked(conflict) {
+		t.Assert(e.transient && !e.commitUnknown)
+	} else {
+		t.Error("error label")
+	}
+	if let .Ok(_) = Checked(bson.D()) {
+		t.Error("missing ok")
+	}
+}
+
+@Test
+fun TestMongoCommandMetadata(t: ^testing.Test) {
+	let invalid = [bson.D(), bson.D().Int("saslStart", 1), bson.D().Int("commitTransaction", 1), bson.D().Int("find", 1).Long("txnNumber", 7), bson.D().Int("ping", 1).Str("$db", "admin")]
+	for cmd in invalid {
+		if let .Ok(_) = Validate(cmd, false) {
+			t.Error("caller metadata accepted")
+		}
+	}
+	let cmd = bson.D().Int("ping", 1).Doc("writeConcern", bson.D().Int("w", 0))
+	if let .Ok(_) = Validate(cmd, true) {
+		t.Error("managed concern overridden")
+	}
+}
+
+@Test
+fun TestMongoPoolLifetime(t: ^testing.Test) {
+	let settings = [Options{ port: 0 }, Options{ database: "bad/name" }, Options{ poolSize: 0 }, Options{ attempts: 0 }, Options{ commitAttempts: 0 }, Options{ ioMs: 0 }, Options{ username: "no-password" }]
+	for opts in settings {
+		if let .Ok(_) = Open(opts) {
+			t.Error("invalid settings accepted")
+		}
+	}
+	let opts = Options{ poolSize: 1; waitMs: 0 }
+	if let .Ok(client) = Open(opts) {
+		if let .Err(e) = client.Reserve() {
+			t.Error(e.message)
+		}
+		if let .Err(e) = client.Ping() {
+			t.Assert(e.kind == .Busy)
+		} else {
+			t.Error("capacity")
+		}
+		_ = <-client.used
+		let other = client
+		client.Close()
+		other.Close()
+		if let .Err(e) = other.Ping() {
+			t.Assert(e.kind == .Closed)
+		} else {
+			t.Error("closed client")
+		}
+	} else {
+		t.Error("valid options")
+	}
+}

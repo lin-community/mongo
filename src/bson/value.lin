@@ -1,0 +1,121 @@
+//! Ordered BSON documents. The first field of a MongoDB command is significant.
+//! Binary values and object ids are raw bytes, never decoded as text.
+pub enum Value {
+	Double(F64)
+	Text(String)
+	Object(Document)
+	Array(List[Value])
+	Binary(U8, String)
+	Undefined
+	ObjectId(String)
+	Boolean(Bool)
+	DateTime(I64)
+	Null
+	Regex(String, String)
+	DbPointer(String, String)
+	JavaScript(String)
+	Symbol(String)
+	Scoped(String, Document)
+	Int32(I32)
+	Timestamp(U32, U32)
+	Int64(I64)
+	Decimal128(String)
+	MinKey
+	MaxKey
+}
+
+pub struct Field {
+	pub name: String
+	pub value: Value
+}
+
+pub struct Document {
+	pub fields: List[Field] = []
+}
+
+pub fun D() -> Document {
+	Document{}
+}
+
+def Document {
+	/// Append to the same ordered document. Use Copy before adding metadata to a caller's command.
+	pub fun Add(self, key: String, value: Value) -> Document {
+		self.fields.Push(Field{ name: key; value: value })
+		self
+	}
+
+	pub fun Str(self, key: String, value: String) -> Document {
+		self.Add(key, .Text(value))
+	}
+
+	pub fun Long(self, key: String, value: I64) -> Document {
+		self.Add(key, .Int64(value))
+	}
+
+	pub fun Int(self, key: String, value: I32) -> Document {
+		self.Add(key, .Int32(value))
+	}
+
+	pub fun BoolVal(self, key: String, value: Bool) -> Document {
+		self.Add(key, .Boolean(value))
+	}
+
+	pub fun Doc(self, key: String, value: Document) -> Document {
+		self.Add(key, .Object(value))
+	}
+
+	pub fun ArrayOf(self, key: String, value: List[Value]) -> Document {
+		self.Add(key, .Array(value))
+	}
+
+	pub fun Copy(self) -> Document {
+		let copy = D()
+		for item in self.fields {
+			copy.fields.Push(item)
+		}
+		copy
+	}
+
+	pub fun Get(self, key: String) -> ?Value {
+		for item in self.fields {
+			if item.name == key { return .Some(item.value) }
+		}
+		.None
+	}
+
+	pub fun Number(self, key: String) -> ?I64 {
+		match self.Get(key) {
+			.Some(.Int64(v)) => .Some(v)
+			.Some(.Int32(v)) => .Some(v as I64)
+			_ => .None
+		}
+	}
+
+	pub fun Text(self, key: String) -> ?String {
+		if let .Some(.Text(v)) = self.Get(key) {
+			return .Some(v)
+		}
+		.None
+	}
+
+	pub fun Flag(self, key: String) -> ?Bool {
+		if let .Some(.Boolean(v)) = self.Get(key) {
+			return .Some(v)
+		}
+		.None
+	}
+
+	pub fun Child(self, key: String) -> ?Document {
+		if let .Some(.Object(v)) = self.Get(key) {
+			return .Some(v)
+		}
+		.None
+	}
+
+	pub fun Items(self, key: String) -> ?List[Value] {
+		if let .Some(.Array(v)) = self.Get(key) {
+			return .Some(v)
+		}
+		.None
+	}
+}

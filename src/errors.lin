@@ -1,0 +1,111 @@
+//! Keep delivery uncertainty distinct from a definite server-side rejection.
+import mongo.bson
+
+pub enum Kind {
+	Invalid
+	Closed
+	Busy
+	Connect
+	Auth
+	Protocol
+	Unsupported
+	Server
+	Duplicate
+	Uncertain
+	Application
+}
+
+pub struct Error {
+	pub kind: Kind
+	pub message: String
+	pub code: I64 = 0
+	pub transient: Bool = false
+	pub retryable: Bool = false
+	pub commitUnknown: Bool = false
+}
+
+pub fun Failure(kind: Kind, message: String) -> Error {
+	Error{ kind: kind; message: message }
+}
+
+fun UnknownCommit(code: I64) -> Error {
+	Error{
+		kind: .Uncertain
+		message: "mongo: commit outcome unknown"
+		code: code
+		commitUnknown: true
+	}
+}
+
+fun Protocol() -> Error {
+	Failure(.Protocol, "mongo: malformed response")
+}
+
+fun Label(doc: bson.Document, expected: String) -> Bool {
+	if let .Some(labels) = doc.Items("errorLabels") {
+		for value in labels {
+			if let .Text(s) = value {
+				if s == expected { return true }
+			}
+		}
+	}
+	false
+}
+
+fun ServerError(doc: bson.Document, detail: bson.Document, concern: Bool) -> Error {
+	let code = detail.Number("code") ?? 0
+	let duplicate = code == 11000 || code == 11001 || code == 12582
+	let kind: Kind = if concern {
+		.Uncertain
+	} else if duplicate {
+		.Duplicate
+	} else {
+		.Server
+	}
+	let reason = if concern {
+		"write concern"
+	} else if duplicate {
+		"duplicate key"
+	} else {
+		"command"
+	}
+	Error{
+		kind: kind
+		code: code
+		message: "mongo: " + reason + " failed (code " + I64ToString(code) + ")"
+		transient: Label(doc, "TransientTransactionError")
+		retryable: Label(doc, "RetryableWriteError")
+		commitUnknown: Label(doc, "UnknownTransactionCommitResult")
+	}
+}
+
+fun Checked(doc: bson.Document) -> bson.Document ! Error {
+	let ok = match doc.Get("ok") {
+		.Some(.Double(v)) => v == 1.0
+		.Some(.Int32(n)) => n == 1
+		.Some(.Int64(n)) => n == 1
+		_ => {
+			return .Err(Protocol())
+		}
+	}
+	if !ok { return .Err(ServerError(doc, doc, false)) }
+	if let .Some(value) = doc.Get("writeErrors") {
+		if let .Array(errors) = value {
+			if errors.Len() > 0 {
+				if let .Object(first) = errors[0] {
+					return .Err(ServerError(doc, first, false))
+				}
+				return .Err(Protocol())
+			}
+		} else {
+			return .Err(Protocol())
+		}
+	}
+	if let .Some(value) = doc.Get("writeConcernError") {
+		if let .Object(detail) = value {
+			return .Err(ServerError(doc, detail, true))
+		}
+		return .Err(Protocol())
+	}
+	.Ok(doc)
+}

@@ -1,0 +1,213 @@
+//! A transaction owns one connection. Reconnects during commit preserve lsid and txnNumber.
+import mongo.bson
+import std.time
+
+/// One attempt that acquired a connection. Times include dialing in acquireNanos
+/// and the callback plus commit/abort in activeNanos. Counts exclude handshakes.
+pub struct TransactionSample {
+	pub acquireNanos: I64
+	pub activeNanos: I64
+	pub commands: I64
+	pub commits: I64
+	pub transaction: Bool = true
+}
+
+pub type TransactionObserver = (TransactionSample) -> Unit
+
+def Client {
+	/// The copy shares the same pool. The observer runs after releasing the slot.
+	/// Keep it nonblocking and safe for concurrent callers if the copy is shared.
+	pub fun ObserveTransactions(self, observer: TransactionObserver) -> Client {
+		var copy = self
+		copy.observer = .Some(observer)
+		copy.includeCommands = false
+		copy
+	}
+
+	/// Also measure standalone commands and finds. A cursor counts every batch,
+	/// but only one acquisition. No synthetic commit for a standalone operation.
+
+	pub fun ObserveOperations(self, observer: TransactionObserver) -> Client {
+		var copy = self.ObserveTransactions(observer)
+		copy.includeCommands = true
+		copy
+	}
+}
+
+// Copies of the public handle share the same lifetime and error state.
+pub struct Tx {
+	state: ^State
+}
+
+struct State {
+	connection: ^Connection
+	database: String
+	active: Bool = true
+	started: Bool = false
+	commands: I64 = 0
+	commits: I64 = 0
+	failed: ?Error = .None
+}
+
+fun Identify(cmd: bson.Document, conn: ^Connection) -> bson.Document {
+	let session = bson.D().Add("id", .Binary(4, conn.session))
+	cmd.Doc("lsid", session).Long("txnNumber", conn.txnNumber).BoolVal("autocommit", false)
+}
+
+def Tx {
+	fun Send(self, database: String, command: bson.Document, sequences: String) -> bson.Document ! Error {
+		if sequences == "" {
+			try Validate(command, true)
+		}
+		let cmd = Identify(command.Copy(), self.state.connection)
+		if !self.state.started {
+			_ = cmd.BoolVal("startTransaction", true).Doc("readConcern", bson.D().Str("level", "snapshot"))
+			self.state.started = true
+		}
+		self.state.commands += 1
+		self.state.connection.CallWithSequences(database, cmd, sequences)
+	}
+
+	fun Active(self) -> Unit ! Error {
+		if !self.state.active {
+			return .Err(Failure(.Closed, "mongo: expired transaction"))
+		}
+		if let .Some(err) = self.state.failed {
+			return .Err(err)
+		}
+		.Ok(.())
+	}
+
+	/// A command failure poisons the transaction even if the callback ignores the error.
+
+	pub fun Command(self, command: bson.Document) -> bson.Document ! Error {
+		try self.Active()
+		let result = self.Send(self.state.database, command, "")
+		if let .Err(e) = result {
+			self.state.failed = .Some(e)
+		}
+		result
+	}
+
+	/// Best-effort cursor cleanup inside a transaction session without poisoning `self.state.failed`.
+	fun KillCursorRaw(self, command: bson.Document) {
+		if !self.state.connection.healthy { return }
+		let cmd = Identify(command.Copy(), self.state.connection)
+		_ = self.state.connection.Call(self.state.database, cmd)
+	}
+}
+
+fun Abort(tx: ^Tx) {
+	if !tx.state.started || !tx.state.connection.healthy { return }
+	let cmd = Identify(bson.D().Int("abortTransaction", 1), tx.state.connection)
+	_ = tx.state.connection.Call("admin", cmd)
+}
+
+fun Reconnect(client: Client, conn: ^Connection) -> Unit ! Error {
+	conn.socket.Close()
+	var fresh = try client.Dial()
+	if !fresh.server.transactions {
+		fresh.socket.Close()
+		return .Err(Failure(.Unsupported, "mongo: transactions unavailable"))
+	}
+	fresh.session = conn.session
+	fresh.txnNumber = conn.txnNumber
+	*conn = fresh
+	.Ok(.())
+}
+
+fun Commit(client: Client, state: ^State) -> Unit ! Error {
+	let conn = state.connection
+	let wc = bson.D().Str("w", "majority").Long("wtimeout", client.options.ioMs)
+	let cmd = Identify(bson.D().Int("commitTransaction", 1).Doc("writeConcern", wc), conn)
+	var lastCode = 0
+	for attempt in 0..client.options.commitAttempts {
+		if attempt > 0 {
+			time.SleepMillis(10 * attempt)
+			if !conn.healthy {
+				if let .Err(_) = Reconnect(client, conn) {
+					continue
+				}
+			}
+		}
+		state.commits += 1
+		match conn.Call("admin", cmd) {
+			.Ok(_) => {
+				return .Ok(.())
+			}
+			.Err(e) => {
+				lastCode = e.code
+				if e.kind == .Uncertain || e.commitUnknown || e.retryable { continue }
+				// Once a reply has been lost, never infer a failed commit from a later rejection.
+				if attempt > 0 { break }
+				return .Err(e)
+			}
+		}
+	}
+	conn.healthy = false
+	.Err(UnknownCommit(lastCode))
+}
+
+fun Once[T](client: Client, body: (^Tx) -> T ! Error) -> T ! Error {
+	var began = 0
+	if let .Some(_) = client.observer {
+		began = time.NowNanos()
+	}
+	let conn = try client.Borrow()
+	var acquired = 0
+	if let .Some(_) = client.observer {
+		acquired = time.NowNanos()
+	}
+	let tx = box Tx{
+		state: box State{ connection: conn; database: client.options.database }
+	}
+	defer {
+		if tx.state.active {
+			tx.state.active = false
+			conn.healthy = false
+		}
+		client.Return(conn)
+		if let .Some(report) = client.observer {
+			report(TransactionSample{
+				acquireNanos: acquired - began
+				activeNanos: time.ElapsedNanos(acquired)
+				commands: tx.state.commands
+				commits: tx.state.commits
+			})
+		}
+	}
+	if !conn.server.transactions {
+		tx.state.active = false
+		return .Err(Failure(.Unsupported, "mongo: use a writable replica set for transactions"))
+	}
+	conn.txnNumber += 1
+	let result = body(tx)
+	tx.state.active = false
+	if let .Some(e) = tx.state.failed {
+		Abort(tx)
+		return .Err(e)
+	}
+	if let .Err(_) = result {
+		Abort(tx)
+		return result
+	}
+	if tx.state.started {
+		try Commit(client, tx.state)
+	}
+	result
+}
+
+/// The callback can run again on a labeled transient failure. Keep external effects outside it.
+pub fun WithTransaction[T](client: Client, body: (^Tx) -> T ! Error) -> T ! Error {
+	for attempt in 1..client.options.attempts {
+		let result = Once[T](client, body)
+		if let .Err(e) = result {
+			if e.transient && !e.commitUnknown && e.kind != .Uncertain {
+				time.SleepMillis(3 * attempt)
+				continue
+			}
+		}
+		return result
+	}
+	Once[T](client, body)
+}

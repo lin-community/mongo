@@ -1,0 +1,44 @@
+import std.testing
+
+// RFC 7677 section 3, public interoperability transcript.
+fun Transcript(t: ^testing.Test) -> Unit ! String {
+	let user = try New("user", "pencil")
+	let first = user.Begin("rOprNGfwEbeRWgbNEkqO")
+	t.Equal(first.Message(), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+	let nonce = "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+	let challenge = "r=" + nonce + ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+	let proof = try first.Respond(challenge)
+	t.Equal(proof.response, "c=biws,r=" + nonce + ",p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+	t.Assert(proof.Verify("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="))
+	t.Assert(!proof.Verify("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G0="))
+	t.Assert(!proof.Verify("e=invalid-proof"))
+	let second = try first.Respond(challenge)
+	t.Equal(second.response, proof.response)
+	.Ok(.())
+}
+
+@Test
+fun TestScramTranscript(t: ^testing.Test) {
+	if let .Err(e) = Transcript(t) {
+		t.Error(e)
+	}
+}
+
+@Test
+fun TestScramRejectsInvalidChallenges(t: ^testing.Test) {
+	if let .Ok(_) = New("user", "密码") {
+		t.Error("SASLprep required")
+	}
+	if let .Ok(c) = New("a,b=c", "password") {
+		let start = c.Begin("n")
+		t.Equal(start.Message(), "n,,n=a=2Cb=3Dc,r=n")
+		let invalid = ["r=n,s=YWJj,i=4096", "r=no,s=YWJj,i=10", "r=wrong,s=YWJj,i=4096", "r=no,s=YWJj,i=10000000", "r=no,s=YWJj!,i=4096", "m=bad,r=no,s=YWJj,i=4096"]
+		for input in invalid {
+			if let .Ok(_) = start.Respond(input) {
+				t.Error("accepted challenge")
+			}
+		}
+	} else {
+		t.Error("valid credentials")
+	}
+}

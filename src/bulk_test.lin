@@ -1,0 +1,132 @@
+import std.testing
+import mongo.bson
+
+@Test
+fun TestMongo8Hello(t: ^testing.Test) {
+	let hello = bson.D().BoolVal("isWritablePrimary", true).Str("setName", "lineRs").Int("logicalSessionTimeoutMinutes", 30)
+	for version in [13, 21, 24] {
+		if let .Ok(_) = ParseHello(hello.Copy().Long("maxWireVersion", version), "lineRs") {
+			t.Error("accepted an endpoint without cross-namespace bulkWrite")
+		}
+	}
+	let current = hello.Copy().Int("maxWireVersion", 25).Int("maxWriteBatchSize", 3).Int("maxMessageSizeBytes", 4096)
+	let info = ParseHello(current, "lineRs") ?? ServerInfo{}
+	t.Assert(info.transactions && info.maxBatch == 3 && info.maxMessage == 4096)
+	if let .Ok(_) = ParseHello(current.Copy().Int("maxBsonObjectSize", 0), "lineRs") {
+		t.Error("invalid limit")
+	}
+	let larger = hello.Copy().Int("maxWireVersion", 26).Int("maxWriteBatchSize", 200000).Int("maxMessageSizeBytes", 96000000)
+	let capped = ParseHello(larger, "lineRs") ?? ServerInfo{}
+	t.Assert(capped.transactions && capped.maxBatch == 100000 && capped.maxMessage == 48000000)
+	if let .Ok(_) = Validate(bson.D().Int("bulkWrite", 1), true) {
+		t.Error("raw command bypasses bulk reply checks")
+	}
+}
+
+fun SampleWrites() -> List[Write] {
+	let key = bson.D().Long("_id", 7)
+	let update = bson.D().Doc("$inc", bson.D().Long("version", 1))
+	[Write.UpdateOne("players", key, update), .Insert("ledger", key), .Insert("players", bson.D().Long("_id", 8))]
+}
+
+@Test
+fun TestMongoWriteSequences(t: ^testing.Test) {
+	let batch = WriteBatchAt("world", SampleWrites(), 0, ServerInfo{}) ?? {
+		t.Error("valid batch rejected")
+		return
+	}
+	t.Equal(batch.inserts, 2)
+	t.Equal(batch.updates, 1)
+	let bytes = batch.sequences
+	t.Assert(bytes.ByteAt(0) == 1 && bytes.Slice(5, 9) == "ops\0")
+	let end = (bson.Read32(bytes, 1) ?? 0) + 1
+	let ns = bytes.Slice(end, bytes.Len())
+	let players = bson.Encode(bson.D().Str("ns", "world.players")) ?? ""
+	let ledger = bson.Encode(bson.D().Str("ns", "world.ledger")) ?? ""
+	t.Assert(ns.ByteAt(0) == 1 && ns.Slice(5, 12) == "nsInfo\0")
+	t.Equal(bson.Read32(ns, 1) ?? 0, ns.Len() - 1)
+	t.Equal(ns.Slice(12, ns.Len()), players + ledger)
+	var pos = 9
+	for expected in [0, 1, 0] {
+		let next = pos + (bson.Read32(bytes, pos) ?? 0)
+		let op = bson.Decode(bytes.Slice(pos, next)) ?? bson.D()
+		let field = if pos == 9 { "update" } else { "insert" }
+		t.Equal(op.Number(field) ?? -1, expected)
+		pos = next
+	}
+	t.Equal(pos, end)
+	let packet = Packet(bson.D().Int("bulkWrite", 1), 13, 4096, bytes) ?? ""
+	t.Equal(bson.Read32(packet, 0) ?? 0, packet.Len())
+	t.Equal(packet.Slice(packet.Len() - bytes.Len(), packet.Len()), bytes)
+}
+
+@Test
+fun TestMongoBatchLimits(t: ^testing.Test) {
+	let writes = SampleWrites()
+	for name in ["", "bad\0collection"] {
+		if let .Ok(_) = WriteBatchAt("world", [.Insert(name, bson.D())], 0, ServerInfo{}) {
+			t.Error("invalid namespace")
+		}
+	}
+	let count = WriteBatchAt("world", writes, 0, ServerInfo{ maxBatch: 1 }) ?? {
+		t.Error("batch by count")
+		return
+	}
+	t.Assert(count.inserts == 0 && count.updates == 1)
+	let remaining = WriteBatchAt("world", writes, 1, ServerInfo{}) ?? {
+		t.Error("batch continuation")
+		return
+	}
+	let raw = remaining.sequences
+	let first = bson.Decode(raw.Slice(9, 9 + (bson.Read32(raw, 9) ?? 0))) ?? bson.D()
+	t.Equal(first.Number("insert") ?? -1, 0)
+	t.Assert(remaining.inserts == 2 && remaining.updates == 0)
+	// Subtract the two kind-1 headers, already accounted for in BULK_OVERHEAD.
+	let exact = BULK_OVERHEAD + count.sequences.Len() - 9 - 12
+	let limits = ServerInfo{ maxMessage: exact }
+	let bySize = WriteBatchAt("world", writes, 0, limits) ?? {
+		t.Error("batch by size")
+		return
+	}
+	t.Equal(bySize.sequences, count.sequences)
+	for bad in [ServerInfo{ maxMessage: exact - 1 }, ServerInfo{ maxBson: 16 }] {
+		if let .Ok(_) = WriteBatchAt("world", writes, 0, bad) {
+			t.Error("oversize document sent")
+		}
+	}
+}
+
+fun Summary(inserts: I32, matched: I32, modified: I32) -> bson.Document {
+	bson.D().Int("nErrors", 0).Int("nInserted", inserts).Int("nMatched", matched).Int("nModified", modified).Int("nDeleted", 0).Int("nUpserted", 0)
+}
+
+@Test
+fun TestMongoBulkReply(t: ^testing.Test) {
+	let batch = WriteBatch{ sequences: ""; inserts: 4; updates: 2 }
+	let counts = BulkCounts(Summary(4, 2, 2), batch, []) ?? BulkResult{}
+	t.Assert(counts.matched == 2 && counts.inserted == 4 && counts.modified == 2)
+	let missed = BulkCounts(Summary(4, 1, 1), batch, []) ?? BulkResult{}
+	t.Equal(missed.matched, 1)
+	let failure = bson.D().Int("idx", 3).Int("ok", 0).Int("code", 11000)
+	let reply = bson.D().Int("ok", 1).Int("nErrors", 1)
+	if let .Err(e) = BulkCounts(reply, batch, [.Object(failure)]) {
+		t.Assert(e.kind == .Duplicate && e.code == 11000)
+	} else {
+		t.Error("write error in cursor ignored")
+	}
+	let labels = reply.Copy().ArrayOf("errorLabels", [.Text("TransientTransactionError")])
+	let conflict = bson.D().Int("idx", 0).Int("code", 112)
+	if let .Err(e) = BulkCounts(labels, batch, [.Object(conflict)]) {
+		t.Assert(e.transient && e.code == 112)
+	} else {
+		t.Error("transient bulk error lost")
+	}
+	for bad in [bson.D(), reply, Summary(3, 2, 2), Summary(4, 3, 2), Summary(4, 1, 2)] {
+		if let .Ok(_) = BulkCounts(bad, batch, []) {
+			t.Error("incomplete batch passed")
+		}
+	}
+	if let .Ok(_) = BulkCounts(Summary(4, 2, 2), batch, [.Object(failure)]) {
+		t.Error("inconsistent cursor accepted")
+	}
+}

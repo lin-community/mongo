@@ -1,0 +1,103 @@
+//! Small command surface for bounded queries and acknowledged writes.
+import mongo.bson
+
+fun First(rows: List[bson.Document]) -> ?bson.Document {
+	if rows.Len() == 0 { return .None }
+	.Some(rows[0])
+}
+
+fun InsertCmd(collection: String, data: bson.Document) -> bson.Document {
+	bson.D().Str("insert", collection).ArrayOf("documents", [bson.Value.Object(data)])
+}
+
+fun UpdateCmd(collection: String, filter: bson.Document, change: bson.Document, upsert: Bool, multi: Bool) -> bson.Document {
+	let op = bson.D().Doc("q", filter).Doc("u", change).BoolVal("upsert", upsert).BoolVal("multi", multi)
+	bson.D().Str("update", collection).ArrayOf("updates", [bson.Value.Object(op)])
+}
+
+fun DeleteCmd(collection: String, filter: bson.Document) -> bson.Document {
+	let op = bson.D().Doc("q", filter).Int("limit", 1)
+	bson.D().Str("delete", collection).ArrayOf("deletes", [bson.Value.Object(op)])
+}
+
+fun Affected(response: bson.Document) -> I64 ! Error {
+	let n = response.Number("n") ?? -1
+	if n < 0 { return .Err(Failure(.Uncertain, "mongo: missing write count")) }
+	.Ok(n)
+}
+
+def Client {
+	pub fun Find(self, collection: String, filter: bson.Document, sort: bson.Document, limit: I64) -> List[bson.Document] ! Error {
+		let request = try FindCmd(collection, filter, sort, limit)
+		let find: (^Connection, CommandFn) -> List[bson.Document] ! Error = (conn, run) => Collect(conn, run, (cmd) => {
+			_ = run(cmd)
+		}, collection, request, limit)
+		Standalone[List[bson.Document]](self, find)
+	}
+
+	pub fun FindOne(self, collection: String, filter: bson.Document) -> ?bson.Document ! Error {
+		.Ok(First(try self.Find(collection, filter, bson.D(), 1)))
+	}
+
+	fun Write(self, cmd: bson.Document) -> I64 ! Error {
+		let wc = bson.D().Str("w", "majority").Long("wtimeout", self.options.ioMs)
+		Affected(try self.Command(cmd.Doc("writeConcern", wc)))
+	}
+
+	pub fun Insert(self, collection: String, data: bson.Document) -> Unit ! Error {
+		if try self.Write(InsertCmd(collection, data)) != 1 { return .Err(Protocol()) }
+		.Ok(.())
+	}
+
+	pub fun Update(self, collection: String, filter: bson.Document, change: bson.Document, upsert: Bool) -> I64 ! Error {
+		self.Write(UpdateCmd(collection, filter, change, upsert, false))
+	}
+
+	/// Majority acknowledged. Individual updates are atomic. Retry only idempotent sweeps.
+
+	pub fun UpdateMany(self, collection: String, filter: bson.Document, change: bson.Document) -> I64 ! Error {
+		self.Write(UpdateCmd(collection, filter, change, false, true))
+	}
+
+	pub fun Delete(self, collection: String, filter: bson.Document) -> I64 ! Error {
+		self.Write(DeleteCmd(collection, filter))
+	}
+}
+
+def Tx {
+	pub fun Find(self, collection: String, filter: bson.Document, sort: bson.Document, limit: I64) -> List[bson.Document] ! Error {
+		let request = try FindCmd(collection, filter, sort, limit)
+		let run: CommandFn = (cmd) => self.Command(cmd)
+		let kill: (bson.Document) -> Unit = (cmd) => { self.KillCursorRaw(cmd) }
+		let result = Collect(self.state.connection, run, kill, collection, request, limit)
+		if let .Err(e) = result {
+			if let .None = self.state.failed {
+				self.state.failed = .Some(e)
+			}
+		}
+		result
+	}
+
+	pub fun FindOne(self, collection: String, filter: bson.Document) -> ?bson.Document ! Error {
+		.Ok(First(try self.Find(collection, filter, bson.D(), 1)))
+	}
+
+	pub fun Insert(self, collection: String, data: bson.Document) -> Unit ! Error {
+		if try Affected(try self.Command(InsertCmd(collection, data))) != 1 {
+			return .Err(Protocol())
+		}
+		.Ok(.())
+	}
+
+	pub fun Update(self, collection: String, filter: bson.Document, change: bson.Document, upsert: Bool) -> I64 ! Error {
+		Affected(try self.Command(UpdateCmd(collection, filter, change, upsert, false)))
+	}
+
+	pub fun UpdateMany(self, collection: String, filter: bson.Document, change: bson.Document) -> I64 ! Error {
+		Affected(try self.Command(UpdateCmd(collection, filter, change, false, true)))
+	}
+
+	pub fun Delete(self, collection: String, filter: bson.Document) -> I64 ! Error {
+		Affected(try self.Command(DeleteCmd(collection, filter)))
+	}
+}

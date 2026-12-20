@@ -1,0 +1,49 @@
+//! Read the integer byte order explicitly, including on unaligned slices.
+pub struct Limits {
+	pub bytes: I64 = 16777216
+	pub depth: I64 = 64
+	pub items: I64 = 262144
+	pub allowNonCanonicalArrayKeys: Bool = false
+}
+
+def Limits {
+	pub fun Valid(self) -> Bool {
+		self.bytes >= 5 && self.bytes <= 67108864 && self.depth > 0 && self.depth <= 100 && self.items >= 1 && self.items <= 1048576
+	}
+}
+
+fun Pack(value: I64, n: I64) -> String {
+	let b = StringBuilder.New()
+	for i in 0..n {
+		b.AppendByte((value >> i * 8) as U8)
+	}
+	b.Build()
+}
+
+pub fun Little32(v: I32) -> String {
+	Pack(v as I64, 4)
+}
+
+fun Unpack(input: String, offset: I64, n: I64) -> I64 {
+	var bits: I64 = 0
+	for i in 0..n {
+		bits |= input.ByteAt(offset + i) as I64 << i * 8
+	}
+	bits
+}
+
+pub fun Read32(input: String, at: I64) -> I64 ! String {
+	if at < 0 || at > input.Len() - 4 { return .Err("bson: truncated int32") }
+	.Ok(Unpack(input, at, 4) as I32 as I64)
+}
+
+// Reinterpret a local aligned 64-bit scalar. No access to untrusted pointers.
+fun Bits(value: F64) -> I64 {
+	var local = value
+	unsafe *(&local as *I64)
+}
+
+fun Real(bits: I64) -> F64 {
+	var local = bits
+	unsafe *(&local as *F64)
+}

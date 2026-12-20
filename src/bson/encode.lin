@@ -1,0 +1,211 @@
+//! Pass one validates and measures nested lengths. Pass two writes one buffer.
+import std.strings
+
+fun SortedFlags(flags: String) -> String ! String {
+	let known = "ilmsux"
+	let b = StringBuilder.New()
+	for i in 0..known.Len() {
+		let flag = known.Slice(i, i + 1)
+		if flags.IndexOf(flag) >= 0 {
+			b.Append(flag)
+		}
+	}
+	if b.Len() != flags.Len() { return .Err("bson: invalid regex flags") }
+	.Ok(b.Build())
+}
+
+fun Tag(v: Value) -> U8 {
+	match v {
+		.Double(_) => 1
+		.Text(_) => 2
+		.Object(_) => 3
+		.Array(_) => 4
+		.Binary(_, _) => 5
+		.Undefined => 6
+		.ObjectId(_) => 7
+		.Boolean(_) => 8
+		.DateTime(_) => 9
+		.Null => 10
+		.Regex(_, _) => 11
+		.DbPointer(_, _) => 12
+		.JavaScript(_) => 13
+		.Symbol(_) => 14
+		.Scoped(_, _) => 15
+		.Int32(_) => 16
+		.Timestamp(_, _) => 17
+		.Int64(_) => 18
+		.Decimal128(_) => 19
+		.MinKey => 255
+		.MaxKey => 127
+	}
+}
+
+struct Encoder {
+	limits: Limits
+	lengths: List[I64] = []
+	output: StringBuilder
+	measuring: Bool = true
+	cursor: I64 = 0
+	size: I64 = 0
+	count: I64 = 0
+}
+
+def Encoder {
+	fun Byte(var self, b: U8) {
+		self.size += 1
+		if !self.measuring {
+			self.output.AppendByte(b)
+		}
+	}
+
+	fun Raw(var self, value: String) {
+		self.size += value.Len()
+		if !self.measuring {
+			self.output.Append(value)
+		}
+	}
+
+	fun Number(var self, value: I64, n: I64) {
+		self.size += n
+		if !self.measuring {
+			for i in 0..n {
+				self.output.AppendByte((value >> i * 8) as U8)
+			}
+		}
+	}
+
+	fun CString(var self, s: String) -> Unit ! String {
+		if self.measuring && (s.IndexOf("\0") >= 0 || !s.IsValidUtf8()) {
+			return .Err("bson: invalid cstring")
+		}
+		self.Raw(s)
+		self.Byte(0)
+		.Ok(.())
+	}
+
+	fun Text(var self, s: String) -> Unit ! String {
+		if self.measuring && !s.IsValidUtf8() { return .Err("bson: invalid UTF-8") }
+		self.Number(s.Len() + 1, 4)
+		self.Raw(s)
+		self.Byte(0)
+		.Ok(.())
+	}
+
+	fun Begin(var self) -> I64 {
+		let index = self.cursor
+		self.cursor += 1
+		if self.measuring {
+			self.lengths.Push(self.size)
+		}
+		self.Number(self.lengths[index], 4)
+		index
+	}
+
+	fun End(var self, index: I64) {
+		if self.measuring {
+			self.lengths.Set(index, self.size - self.lengths[index])
+		}
+	}
+
+	fun Object(var self, doc: Document, depth: I64) -> Unit ! String {
+		if depth > self.limits.depth { return .Err("bson: depth limit") }
+		let index = self.Begin()
+		let seen = Set[String].New()
+		for item in doc.fields {
+			if self.measuring {
+				if seen.Has(item.name) { return .Err("bson: duplicate key") }
+				seen.Add(item.name)
+			}
+			try self.Element(item.name, item.value, depth)
+		}
+		self.Byte(0)
+		self.End(index)
+		.Ok(.())
+	}
+
+	fun ArrayBody(var self, values: List[Value], depth: I64) -> Unit ! String {
+		if depth > self.limits.depth { return .Err("bson: depth limit") }
+		let index = self.Begin()
+		for i in 0..values.Len() {
+			try self.Element(I64ToString(i), values[i], depth)
+		}
+		self.Byte(0)
+		self.End(index)
+		.Ok(.())
+	}
+
+	fun Element(var self, key: String, v: Value, depth: I64) -> Unit ! String {
+		self.count += 1
+		if self.count > self.limits.items { return .Err("bson: item limit") }
+		self.Byte(Tag(v))
+		try self.CString(key)
+		match v {
+			.Double(x) => self.Number(Bits(x), 8)
+			.Text(s) => try self.Text(s)
+			.Object(obj) => try self.Object(obj, depth + 1)
+			.Array(xs) => try self.ArrayBody(xs, depth + 1)
+			.Binary(kind, data) => {
+				let extra = if kind == 2 { 4 } else { 0 }
+				self.Number(data.Len() + extra, 4)
+				self.Byte(kind)
+				if kind == 2 {
+					self.Number(data.Len(), 4)
+				}
+				self.Raw(data)
+			}
+			.ObjectId(raw) => {
+				if raw.Len() != 12 { return .Err("bson: invalid object id") }
+				self.Raw(raw)
+			}
+			.Boolean(b) => self.Byte(if b { 1 } else { 0 })
+			.DateTime(n) => self.Number(n, 8)
+			.Regex(pattern, flags) => {
+				try self.CString(pattern)
+				try self.CString(try SortedFlags(flags))
+			}
+			.DbPointer(name, raw) => {
+				if raw.Len() != 12 { return .Err("bson: invalid pointer") }
+				try self.Text(name)
+				self.Raw(raw)
+			}
+			.JavaScript(code) => try self.Text(code)
+			.Symbol(s) => try self.Text(s)
+			.Scoped(code, scope) => {
+				let index = self.Begin()
+				try self.Text(code)
+				try self.Object(scope, depth + 1)
+				self.End(index)
+			}
+			.Int32(n) => self.Number(n as I64, 4)
+			.Timestamp(seconds, increment) => {
+				self.Number(increment as I64, 4)
+				self.Number(seconds as I64, 4)
+			}
+			.Int64(n) => self.Number(n, 8)
+			.Decimal128(raw) => {
+				if raw.Len() != 16 { return .Err("bson: invalid decimal128") }
+				self.Raw(raw)
+			}
+			.MinKey | .MaxKey | .Null | .Undefined => {}
+		}
+		if self.size > self.limits.bytes { return .Err("bson: byte limit") }
+		.Ok(.())
+	}
+}
+
+pub fun EncodeWith(doc: Document, limits: Limits) -> String ! String {
+	if !limits.Valid() { return .Err("bson: invalid limits") }
+	let enc = box Encoder{ limits: limits; output: StringBuilder.New() }
+	try enc.Object(doc, 1)
+	if enc.size > limits.bytes { return .Err("bson: byte limit") }
+	enc.measuring = false
+	enc.cursor = 0
+	enc.count = 0
+	enc.size = 0
+	try enc.Object(doc, 1)
+	.Ok(enc.output.Build())
+}
+
+pub fun Encode(doc: Document) -> String ! String {
+	EncodeWith(doc, Limits{})
+}

@@ -1,0 +1,56 @@
+//! SCRAM-SHA-256 only. PBKDF2 needs one 32-byte output block.
+import std.hash
+
+fun Digest(input: String) -> String {
+	let b = StringBuilder.New()
+	for x in hash.Sha256Bytes(input) {
+		b.AppendByte(x)
+	}
+	b.Build()
+}
+
+struct Hmac {
+	inner: String
+	outer: String
+}
+
+fun Key(raw: String) -> Hmac {
+	let key = if raw.Len() > 64 { Digest(raw) } else { raw }
+	let a = StringBuilder.New()
+	let b = StringBuilder.New()
+	for i in 0..64 {
+		let octet: U8 = if i < key.Len() { key.ByteAt(i) } else { 0 }
+		a.AppendByte(octet ^ 54)
+		b.AppendByte(octet ^ 92)
+	}
+	Hmac{ inner: a.Build(); outer: b.Build() }
+}
+
+def Hmac {
+	fun Sum(self, message: String) -> String {
+		Digest(self.outer + Digest(self.inner + message))
+	}
+}
+
+fun Xor32(a: String, b: String) -> String {
+	let result = StringBuilder.New()
+	for i in 0..32 {
+		result.AppendByte(a.ByteAt(i) ^ b.ByteAt(i))
+	}
+	result.Build()
+}
+
+fun Derive(password: String, salt: String, iterations: I64) -> String {
+	let hmac = Key(password)
+	let seed = StringBuilder.New()
+	seed.Append(salt)
+	seed.Append("\0\0\0")
+	seed.AppendByte(1)
+	var last = hmac.Sum(seed.Build())
+	var result = last
+	for _ in 1..iterations {
+		last = hmac.Sum(last)
+		result = Xor32(result, last)
+	}
+	result
+}

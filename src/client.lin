@@ -1,0 +1,288 @@
+//! A Client is a shareable handle. Connections and transactions are single-owner.
+import mongo.bson
+import mongo.scram
+import std.net
+import std.rand
+import std.time
+import std.strings
+
+pub struct Options {
+	pub host: String = "127.0.0.1"
+	pub port: I64 = 27017
+	pub database: String = "test"
+	pub username: String = ""
+	pub password: String = ""
+	pub authDb: String = "admin"
+	pub replicaSet: String = ""
+	pub poolSize: I64 = 4
+	pub waitMs: I64 = 2000
+	pub idleMs: I64 = 30000
+	pub ioMs: I64 = 5000
+	pub attempts: I64 = 4
+	pub commitAttempts: I64 = 3
+}
+
+pub struct Client {
+	options: Options
+	credentials: ?scram.Credentials
+	idle: Channel[Connection]
+	used: Channel[I64]
+	observer: ?TransactionObserver = .None
+	includeCommands: Bool = false
+}
+
+pub struct PoolStats {
+	pub idle: I64
+	pub inUse: I64
+	pub capacity: I64
+}
+
+fun ValidDatabase(value: String) -> Bool {
+	if value.Len() < 1 || value.Len() > 63 { return false }
+	for i in 0..value.Len() {
+		let c = value.ByteAt(i)
+		if c >= b'a' && c <= b'z' { continue }
+		if c >= b'A' && c <= b'Z' { continue }
+		if c >= b'0' && c <= b'9' { continue }
+		if c != b'_' && c != b'-' { return false }
+	}
+	true
+}
+
+pub fun Open(options: Options) -> Client ! Error {
+	if !ValidDatabase(options.database) || !ValidDatabase(options.authDb) || options.host == "" || options.port < 1 || options.port > 65535 {
+		return .Err(Failure(.Invalid, "mongo: invalid endpoint or database"))
+	}
+	if options.poolSize < 1 || options.poolSize > 1024 || options.ioMs < 1 || options.ioMs > 86400000 || options.waitMs < 0 || options.idleMs < 0 {
+		return .Err(Failure(.Invalid, "mongo: invalid pool options"))
+	}
+	if options.attempts < 1 || options.attempts > 32 || options.commitAttempts < 1 || options.commitAttempts > 16 {
+		return .Err(Failure(.Invalid, "mongo: invalid attempt limits"))
+	}
+	var identity: ?scram.Credentials = .None
+	if options.username != "" || options.password != "" {
+		match scram.New(options.username, options.password) {
+			.Ok(c) => {
+				identity = .Some(c)
+			}
+			.Err(e) => {
+				return .Err(Failure(.Invalid, e))
+			}
+		}
+	}
+	.Ok(Client{
+		options: options
+		credentials: identity
+		idle: Channel[Connection].New(options.poolSize)
+		used: Channel[I64].New(options.poolSize)
+	})
+}
+
+fun UuidV4() -> String ! String {
+	let raw = match rand.RandomBytes(16) {
+		.Ok(bs) => bs
+		.Err(e) => return .Err("mongo: random session id failed: " + e.ToString())
+	}
+	let out = StringBuilder.New()
+	for i in 0..16 {
+		var b = raw[i]
+		if i == 6 {
+			b = b & 15 | 64
+		}
+		if i == 8 {
+			b = b & 63 | 128
+		}
+		out.AppendByte(b)
+	}
+	.Ok(out.Build())
+}
+
+def Client {
+	pub fun Stats(self) -> PoolStats {
+		PoolStats{
+			inUse: self.used.Len()
+			idle: self.idle.Len()
+			capacity: self.options.poolSize
+		}
+	}
+
+	fun Dial(self) -> Connection ! Error {
+		let uuid = match UuidV4() {
+			.Ok(bytes) => bytes
+			.Err(e) => {
+				return .Err(Failure(.Connect, e))
+			}
+		}
+		let ip = match net.ResolveHost(self.options.host) {
+			.Ok(addr) => addr
+			.Err(_) => {
+				return .Err(Failure(.Connect, "mongo: resolve host failed"))
+			}
+		}
+		var socket = match net.TcpStream.Connect(ip, self.options.port) {
+			.Ok(stream) => stream
+			.Err(_) => {
+				return .Err(Failure(.Connect, "mongo: connect failed"))
+			}
+		}
+		var conn = Connection{ socket: socket; ioMs: self.options.ioMs; session: uuid }
+		if let .Err(e) = conn.Handshake(self.options, self.credentials) {
+			socket.Close()
+			return .Err(e)
+		}
+		.Ok(conn)
+	}
+
+	fun Reserve(self) -> Unit ! Error {
+		let start = time.NowNanos()
+		var delay = 1
+		for {
+			match self.used.TrySend(1) {
+				.Ok => {
+					return .Ok(.())
+				}
+				.Closed => {
+					return .Err(Failure(.Closed, "mongo: pool closed"))
+				}
+				.Full => {}
+			}
+			let left = self.options.waitMs - time.ElapsedNanos(start) / 1000000
+			if left <= 0 { break }
+			let wait = if left < delay { left } else { delay }
+			time.SleepMillis(wait)
+			if delay < 8 {
+				delay *= 2
+			}
+		}
+		// Final non-blocking attempt after the last sleep.
+		match self.used.TrySend(1) {
+			.Ok => .Ok(.())
+			.Closed => .Err(Failure(.Closed, "mongo: pool closed"))
+			.Full => .Err(Failure(.Busy, "mongo: pool wait timeout"))
+		}
+	}
+
+	fun Borrow(self) -> ^Connection ! Error {
+		try self.Reserve()
+		for {
+			match self.idle.TryRecv() {
+				.Ok(entry) => {
+					if self.options.idleMs == 0 || time.ElapsedNanos(entry.since) / 1000000 < self.options.idleMs {
+						return .Ok(box entry)
+					}
+					var stale = entry.socket
+					stale.Close()
+				}
+				.Empty => {
+					break
+				}
+				.Closed => {
+					_ = <-self.used
+					return .Err(Failure(.Closed, "mongo: pool closed"))
+				}
+			}
+		}
+		match self.Dial() {
+			.Ok(c) => .Ok(box c)
+			.Err(e) => {
+				_ = <-self.used
+				.Err(e)
+			}
+		}
+	}
+
+	fun Return(self, conn: ^Connection) {
+		defer {
+			_ = <-self.used
+		}
+		if conn.healthy {
+			conn.since = time.NowNanos()
+			if let .Ok = self.idle.TrySend(*conn) {
+				return
+			}
+		}
+		conn.socket.Close()
+	}
+
+	pub fun Close(self) {
+		var used = self.used
+		var idle = self.idle
+		used.Close()
+		idle.Close()
+		for {
+			match idle.TryRecv() {
+				.Ok(c) => {
+					var socket = c.socket
+					socket.Close()
+				}
+				_ => {
+					break
+				}
+			}
+		}
+	}
+
+	pub fun Command(self, cmd: bson.Document) -> bson.Document ! Error {
+		try Validate(cmd, false)
+		let call: (^Connection, CommandFn) -> bson.Document ! Error = (_conn, run) => run(cmd)
+		Standalone[bson.Document](self, call)
+	}
+
+	pub fun Ping(self) -> Unit ! Error {
+		_ = try self.Command(bson.D().Int("ping", 1))
+		.Ok(.())
+	}
+}
+
+fun Standalone[T](client: Client, action: (^Connection, CommandFn) -> T ! Error) -> T ! Error {
+	let begin = if client.includeCommands { time.NowNanos() } else { 0 }
+	let conn = try client.Borrow()
+	let acquired = if client.includeCommands { time.NowNanos() } else { 0 }
+	let count = box 0
+	defer {
+		client.Return(conn)
+		if client.includeCommands {
+			if let .Some(report) = client.observer {
+				report(TransactionSample{
+					transaction: false
+					acquireNanos: acquired - begin
+					activeNanos: time.ElapsedNanos(acquired)
+					commands: *count
+					commits: 0
+				})
+			}
+		}
+	}
+	let run: CommandFn = (cmd) => {
+		*count += 1
+		conn.Call(client.options.database, cmd)
+	}
+	action(conn, run)
+}
+
+fun Validate(cmd: bson.Document, tx: Bool) -> Unit ! Error {
+	if cmd.fields.Len() == 0 {
+		return .Err(Failure(.Invalid, "mongo: empty command"))
+	}
+	let op = cmd.fields[0].name.ToLower()
+	match op {
+		"saslstart" | "saslcontinue" | "authenticate" | "logout" | "committransaction" | "aborttransaction" | "endsessions" | "bulkwrite" => {
+			return .Err(Failure(.Invalid, "mongo: reserved command"))
+		}
+		_ => {}
+	}
+	for field in cmd.fields {
+		match field.name {
+			"$db" | "lsid" | "txnNumber" | "autocommit" | "startTransaction" | "txnRetryCounter" => {
+				return .Err(Failure(.Invalid, "mongo: reserved metadata"))
+			}
+			"readConcern" | "writeConcern" => {
+				if tx {
+					return .Err(Failure(.Invalid, "mongo: concern managed by transaction"))
+				}
+			}
+			_ => {}
+		}
+	}
+	.Ok(.())
+}

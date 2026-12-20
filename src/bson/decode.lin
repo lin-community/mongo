@@ -1,0 +1,168 @@
+//! Parse every field within its enclosing document, never the end of the whole packet.
+import std.strings
+
+struct Decoder {
+	data: String
+	limits: Limits
+	at: I64 = 0
+	count: I64 = 0
+}
+
+def Decoder {
+	fun Take(var self, size: I64, end: I64) -> String ! String {
+		if size < 0 || self.at > end - size { return .Err("bson: truncated value") }
+		let start = self.at
+		self.at += size
+		.Ok(self.data.Slice(start, self.at))
+	}
+
+	fun Byte(var self, end: I64) -> U8 ! String {
+		if self.at >= end { return .Err("bson: truncated byte") }
+		let b = self.data.ByteAt(self.at)
+		self.at += 1
+		.Ok(b)
+	}
+
+	fun Integer(var self, n: I64, end: I64) -> I64 ! String {
+		if self.at > end - n { return .Err("bson: truncated integer") }
+		let bits = Unpack(self.data, self.at, n)
+		self.at += n
+		if n == 4 { return .Ok(bits as I32 as I64) }
+		.Ok(bits)
+	}
+
+	fun CString(var self, end: I64) -> String ! String {
+		let start = self.at
+		for self.at < end && self.data.ByteAt(self.at) != 0 {
+			self.at += 1
+		}
+		if self.at >= end { return .Err("bson: unterminated cstring") }
+		let text = self.data.Slice(start, self.at)
+		self.at += 1
+		if !text.IsValidUtf8() { return .Err("bson: invalid UTF-8") }
+		.Ok(text)
+	}
+
+	fun Text(var self, end: I64) -> String ! String {
+		let length = try self.Integer(4, end)
+		if length < 1 { return .Err("bson: invalid string size") }
+		let text = try self.Take(length - 1, end)
+		if try self.Byte(end) != 0 || !text.IsValidUtf8() {
+			return .Err("bson: invalid string")
+		}
+		.Ok(text)
+	}
+
+	fun Boundary(var self, end: I64, minimum: I64) -> I64 ! String {
+		let start = self.at
+		let n = try self.Integer(4, end)
+		if n < minimum || n > end - start { return .Err("bson: invalid document size") }
+		.Ok(start + n)
+	}
+
+	fun Object(var self, depth: I64, end: I64, array: Bool) -> Document ! String {
+		if depth > self.limits.depth { return .Err("bson: depth limit") }
+		let stop = try self.Boundary(end, 5) - 1
+		let result = D()
+		let seen = Set[String].New()
+		for self.at < stop {
+			self.count += 1
+			if self.count > self.limits.items { return .Err("bson: item limit") }
+			let tag = try self.Byte(stop)
+			let name = try self.CString(stop)
+			if array {
+				if !self.limits.allowNonCanonicalArrayKeys && name != I64ToString(result.fields.Len()) {
+					return .Err("bson: invalid array index")
+				}
+			} else {
+				if seen.Has(name) { return .Err("bson: duplicate key") }
+				seen.Add(name)
+			}
+			let item = try self.Payload(tag, depth, stop)
+			_ = result.Add(name, item)
+		}
+		if self.at != stop || try self.Byte(end) != 0 {
+			return .Err("bson: missing document terminator")
+		}
+		.Ok(result)
+	}
+
+	fun Payload(var self, tag: U8, depth: I64, end: I64) -> Value ! String {
+		match tag {
+			1 => .Ok(.Double(Real(try self.Integer(8, end))))
+			2 => .Ok(.Text(try self.Text(end)))
+			3 => .Ok(.Object(try self.Object(depth + 1, end, false)))
+			4 => {
+				let arr = try self.Object(depth + 1, end, true)
+				let values: List[Value] = []
+				for f in arr.fields {
+					values.Push(f.value)
+				}
+				.Ok(.Array(values))
+			}
+			5 => {
+				var n = try self.Integer(4, end)
+				let kind = try self.Byte(end)
+				if kind == 2 {
+					if n < 4 || try self.Integer(4, end) != n - 4 {
+						return .Err("bson: bad legacy binary length")
+					}
+					n -= 4
+				}
+				.Ok(.Binary(kind, try self.Take(n, end)))
+			}
+			6 => .Ok(.Undefined)
+			7 => .Ok(.ObjectId(try self.Take(12, end)))
+			8 => {
+				let b = try self.Byte(end)
+				if b > 1 { return .Err("bson: invalid boolean") }
+				.Ok(.Boolean(b == 1))
+			}
+			9 => .Ok(.DateTime(try self.Integer(8, end)))
+			10 => .Ok(.Null)
+			11 => {
+				let pattern = try self.CString(end)
+				let flags = try self.CString(end)
+				.Ok(.Regex(pattern, flags))
+			}
+			12 => {
+				let name = try self.Text(end)
+				.Ok(.DbPointer(name, try self.Take(12, end)))
+			}
+			13 => .Ok(.JavaScript(try self.Text(end)))
+			14 => .Ok(.Symbol(try self.Text(end)))
+			15 => {
+				let stop = try self.Boundary(end, 14)
+				let code = try self.Text(stop)
+				let scope = try self.Object(depth + 1, stop, false)
+				if self.at != stop { return .Err("bson: invalid scoped code length") }
+				.Ok(.Scoped(code, scope))
+			}
+			16 => .Ok(.Int32(try self.Integer(4, end) as I32))
+			17 => {
+				let increment = try self.Integer(4, end)
+				let seconds = try self.Integer(4, end)
+				.Ok(.Timestamp(seconds as U32, increment as U32))
+			}
+			18 => .Ok(.Int64(try self.Integer(8, end)))
+			19 => .Ok(.Decimal128(try self.Take(16, end)))
+			127 => .Ok(.MaxKey)
+			255 => .Ok(.MinKey)
+			_ => .Err("bson: unsupported tag")
+		}
+	}
+}
+
+pub fun DecodeWith(frame: String, limits: Limits) -> Document ! String {
+	if !limits.Valid() || frame.Len() > limits.bytes {
+		return .Err("bson: byte limit")
+	}
+	let dec = box Decoder{ data: frame; limits: limits }
+	let result = try dec.Object(1, frame.Len(), false)
+	if dec.at != frame.Len() { return .Err("bson: trailing data") }
+	.Ok(result)
+}
+
+pub fun Decode(frame: String) -> Document ! String {
+	DecodeWith(frame, Limits{})
+}

@@ -1,0 +1,77 @@
+import mongo.bson
+
+type CommandFn = (bson.Document) -> bson.Document ! Error
+
+fun BatchSize(left: I64) -> I32 {
+	if left > 64 { return 64 }
+	left as I32
+}
+
+fun FindCmd(collection: String, filter: bson.Document, sort: bson.Document, limit: I64) -> bson.Document ! Error {
+	if collection == "" || limit < 1 || limit > 10000 {
+		return .Err(Failure(.Invalid, "mongo: collection and limit 1..10000 required"))
+	}
+	let cmd = bson.D().Str("find", collection).Doc("filter", filter)
+	if sort.fields.Len() > 0 {
+		_ = cmd.Doc("sort", sort)
+	}
+	_ = cmd.Long("limit", limit).Int("batchSize", BatchSize(limit))
+	if limit == 1 {
+		_ = cmd.BoolVal("singleBatch", true)
+	}
+	.Ok(cmd)
+}
+
+// Follow the cursor on the same connection and in the same session. An empty
+// nonterminal batch or an exhausted budget fails the query instead of truncating it.
+// `kill` runs cursor cleanup without poisoning transaction error state.
+fun Collect(conn: ^Connection, run: CommandFn, kill: (bson.Document) -> Unit, collection: String, request: bson.Document, limit: I64) -> List[bson.Document] ! Error {
+	let open = box 0
+	defer {
+		if *open != 0 && conn.healthy {
+			let ids: List[bson.Value] = [.Int64(*open)]
+			kill(bson.D().Str("killCursors", collection).ArrayOf("cursors", ids))
+		}
+	}
+	let result: List[bson.Document] = []
+	var cmd = request
+	var name = "firstBatch"
+	var bytes = 0
+	for result.Len() < limit {
+		let raw = try run(cmd)
+		let cursor = raw.Child("cursor") ?? bson.D()
+		let id = match cursor.Number("id") {
+			.Some(n) => n
+			.None => {
+				return .Err(Protocol())
+			}
+		}
+		if *open != 0 && id != 0 && id != *open { return .Err(Protocol()) }
+		*open = id
+		bytes += conn.lastBytes
+		if bytes > 33554432 {
+			return .Err(Failure(.Protocol, "mongo: query exceeds 32 MiB"))
+		}
+		let batch = match cursor.Items(name) {
+			.Some(values) => values
+			.None => {
+				return .Err(Protocol())
+			}
+		}
+		if batch.Len() > limit - result.Len() || id != 0 && batch.Len() == 0 {
+			return .Err(Protocol())
+		}
+		for value in batch {
+			match value {
+				.Object(doc) => result.Push(doc)
+				_ => {
+					return .Err(Protocol())
+				}
+			}
+		}
+		if id == 0 || result.Len() == limit { break }
+		cmd = bson.D().Long("getMore", id).Str("collection", collection).Int("batchSize", BatchSize(limit - result.Len()))
+		name = "nextBatch"
+	}
+	.Ok(result)
+}

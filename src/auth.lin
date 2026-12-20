@@ -1,0 +1,101 @@
+import mongo.bson
+import mongo.scram
+
+fun AuthFailure() -> Error {
+	Failure(.Auth, "mongo: SCRAM authentication failed")
+}
+
+fun Payload(doc: bson.Document) -> String ! Error {
+	if let .Some(.Binary(kind, text)) = doc.Get("payload") {
+		if kind == 0 && text.Len() <= 4096 { return .Ok(text) }
+	}
+	.Err(AuthFailure())
+}
+
+fun Continue(id: I32, payload: String) -> bson.Document {
+	bson.D().Int("saslContinue", 1).Int("conversationId", id).Add("payload", .Binary(0, payload))
+}
+
+fun ParseHello(response: bson.Document, expectedSet: String) -> ServerInfo ! Error {
+	if !(response.Flag("isWritablePrimary") ?? false) || response.Number("maxWireVersion") ?? 0 < 25 {
+		return .Err(Failure(.Unsupported, "mongo: expected a writable MongoDB 8.0+ endpoint"))
+	}
+	let name = response.Text("setName") ?? ""
+	if expectedSet != "" && name != expectedSet {
+		return .Err(Failure(.Unsupported, "mongo: replica set mismatch"))
+	}
+	var server = ServerInfo{}
+	let batch = response.Number("maxWriteBatchSize") ?? server.maxBatch
+	let bytes = response.Number("maxMessageSizeBytes") ?? server.maxMessage
+	let document = response.Number("maxBsonObjectSize") ?? server.maxBson
+	if document < 1024 || batch < 1 || bytes < 2048 { return .Err(Protocol()) }
+	if document < server.maxBson {
+		server.maxBson = document
+	}
+	if batch < server.maxBatch {
+		server.maxBatch = batch
+	}
+	if bytes < server.maxMessage {
+		server.maxMessage = bytes
+	}
+	server.transactions = name != "" && response.Number("logicalSessionTimeoutMinutes") ?? 0 > 0
+	.Ok(server)
+}
+
+def Connection {
+	fun Authenticate(var self, db: String, credentials: scram.Credentials) -> Unit ! Error {
+		let first = match credentials.Start() {
+			.Ok(value) => value
+			.Err(_) => {
+				return .Err(AuthFailure())
+			}
+		}
+		let initial = bson.D().Int("saslStart", 1).Str("mechanism", "SCRAM-SHA-256")
+		_ = initial.Add("payload", .Binary(0, first.Message())).Doc("options", bson.D().BoolVal("skipEmptyExchange", true))
+		let challenge = try self.Call(db, initial)
+		let id = match challenge.Get("conversationId") {
+			.Some(.Int32(n)) => n
+			_ => {
+				return .Err(AuthFailure())
+			}
+		}
+		if challenge.Flag("done") ?? true { return .Err(AuthFailure()) }
+		let proof = match first.Respond(try Payload(challenge)) {
+			.Ok(p) => p
+			.Err(_) => {
+				return .Err(AuthFailure())
+			}
+		}
+		let verified = try self.Call(db, Continue(id, proof.response))
+		if verified.Number("conversationId") ?? -1 != id as I64 || !proof.Verify(try Payload(verified)) {
+			return .Err(AuthFailure())
+		}
+		if !(verified.Flag("done") ?? false) {
+			let end = try self.Call(db, Continue(id, ""))
+			if !(end.Flag("done") ?? false) || end.Number("conversationId") ?? -1 != id as I64 || try Payload(end) != "" {
+				return .Err(AuthFailure())
+			}
+		}
+		.Ok(.())
+	}
+
+	fun Handshake(var self, opts: Options, credentials: ?scram.Credentials) -> Unit ! Error {
+		let driver = bson.D().Str("name", "line-mongo").Str("version", "0.1.0")
+		let platform = if BuildTarget.OS == .Windows { "Windows" } else { "Linux" }
+		let info = bson.D().Doc("driver", driver).Doc("os", bson.D().Str("type", platform)).Str("platform", "Lin")
+		let hello = bson.D().Int("hello", 1).Doc("client", info)
+		let response = match self.Call("admin", hello) {
+			.Ok(doc) => doc
+			.Err(_) => {
+				return .Err(Failure(.Connect, "mongo: hello failed"))
+			}
+		}
+		self.server = try ParseHello(response, opts.replicaSet)
+		if let .Some(c) = credentials {
+			if let .Err(_) = self.Authenticate(opts.authDb, c) {
+				return .Err(AuthFailure())
+			}
+		}
+		.Ok(.())
+	}
+}

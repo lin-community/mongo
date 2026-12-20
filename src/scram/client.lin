@@ -1,0 +1,140 @@
+//! SCRAM-SHA-256 client for MongoDB. Conversation state is private to an authentication attempt.
+import std.encoding
+import std.rand
+import std.strings
+
+struct Cached {
+	salt: String
+	iterations: I64
+	salted: String
+}
+
+pub struct Credentials {
+	username: String
+	password: String
+	cache: Channel[Cached]
+}
+
+pub struct First {
+	credentials: Credentials
+	nonce: String
+	bare: String
+}
+
+pub struct Proof {
+	pub response: String
+	expected: String
+}
+
+/// Printable ASCII usernames and passwords are already SASLprep-stable.
+/// Reject control characters and non-ASCII values explicitly per RFC 5802.
+pub fun New(username: String, password: String) -> Credentials ! String {
+	if username.Len() < 1 || username.Len() > 1024 {
+		return .Err("scram: invalid username")
+	}
+	for i in 0..username.Len() {
+		let c = username.ByteAt(i)
+		if c < 32 || c > 126 { return .Err("scram: username requires SASLprep") }
+	}
+	if password.Len() < 1 || password.Len() > 4096 {
+		return .Err("scram: invalid password length")
+	}
+	for i in 0..password.Len() {
+		let c = password.ByteAt(i)
+		if c < 32 || c > 126 { return .Err("scram: password requires SASLprep") }
+	}
+	.Ok(Credentials{
+		username: username
+		password: password
+		cache: Channel[Cached].New(1)
+	})
+}
+
+def Credentials {
+	fun Begin(self, nonce: String) -> First {
+		let name = self.username.Replace("=", "=3D").Replace(",", "=2C")
+		First{ credentials: self; nonce: nonce; bare: "n=" + name + ",r=" + nonce }
+	}
+
+	pub fun Start(self) -> First ! String {
+		let raw = match rand.RandomBytes(24) {
+			.Ok(bs) => bs
+			.Err(e) => return .Err("scram: random nonce failed: " + e.ToString())
+		}
+		let sb = StringBuilder.New()
+		for i in 0..raw.Len() {
+			sb.AppendByte(raw[i])
+		}
+		.Ok(self.Begin(encoding.Base64Encode(sb.Build())))
+	}
+
+	// A one-entry cache belongs to one username and password. Never share it across clients.
+
+	fun Salted(self, salt: String, rounds: I64) -> String {
+		if let .Ok(entry) = self.cache.TryRecv() {
+			if entry.salt == salt && entry.iterations == rounds {
+				_ = self.cache.TrySend(entry)
+				return entry.salted
+			}
+		}
+		let result = Derive(self.password, salt, rounds)
+		_ = self.cache.TrySend(Cached{ salt: salt; iterations: rounds; salted: result })
+		result
+	}
+}
+
+def First {
+	pub fun Message(self) -> String {
+		"n,," + self.bare
+	}
+
+	pub fun Respond(self, challenge: String) -> Proof ! String {
+		if challenge.Len() > 4096 { return .Err("scram: challenge size") }
+		let items = challenge.Split(",")
+		if items.Len() != 3 || items[0].IndexOf("r=") != 0 || items[1].IndexOf("s=") != 0 || items[2].IndexOf("i=") != 0 {
+			return .Err("scram: invalid challenge")
+		}
+		let nonce = items[0].Slice(2, items[0].Len())
+		if nonce.Len() <= self.nonce.Len() || nonce.IndexOf(self.nonce) != 0 {
+			return .Err("scram: invalid server nonce")
+		}
+		for i in 0..nonce.Len() {
+			if nonce.ByteAt(i) < 33 || nonce.ByteAt(i) > 126 {
+				return .Err("scram: invalid server nonce")
+			}
+		}
+		let rawSalt = items[1].Slice(2, items[1].Len())
+		let salt = try encoding.Base64Decode(rawSalt)
+		if salt.Len() == 0 || encoding.Base64Encode(salt) != rawSalt {
+			return .Err("scram: invalid salt")
+		}
+		let count = items[2].Slice(2, items[2].Len())
+		let rounds = I64.Parse(count) ?? 0
+		if rounds < 4096 || rounds > 100000 || I64ToString(rounds) != count {
+			return .Err("scram: iteration count")
+		}
+		let salted = self.credentials.Salted(salt, rounds)
+		let last = "c=biws,r=" + nonce
+		let signed = self.bare + "," + challenge + "," + last
+		let client = Key(salted).Sum("Client Key")
+		let signature = Key(Digest(client)).Sum(signed)
+		let server = Key(salted).Sum("Server Key")
+		let expected = Key(server).Sum(signed)
+		let encoded = encoding.Base64Encode(Xor32(client, signature))
+		.Ok(Proof{ response: last + ",p=" + encoded; expected: expected })
+	}
+}
+
+def Proof {
+	pub fun Verify(self, final: String) -> Bool {
+		if final.Len() != 46 || final.IndexOf("v=") != 0 { return false }
+		let encoded = final.Slice(2, final.Len())
+		let given = encoding.Base64Decode(encoded) ?? ""
+		if given.Len() != 32 || encoding.Base64Encode(given) != encoded { return false }
+		var diff: U8 = 0
+		for i in 0..32 {
+			diff |= self.expected.ByteAt(i) ^ given.ByteAt(i)
+		}
+		diff == 0
+	}
+}
