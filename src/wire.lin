@@ -64,20 +64,28 @@ def Connection {
 		let data = StringBuilder.New()
 		for data.Len() < count {
 			let left = count - data.Len()
-			self.socket.SetReadTimeoutMs(try Remaining(start, self.ioMs))
-			let part = try self.socket.Recv(if left > 16384 { 16384 } else { left })
-			if part.Len() == 0 { return .Err("mongo: EOF") }
-			data.Append(part)
+			self.socket.SetReadTimeout(time.Duration.FromMillis(try Remaining(start, self.ioMs)))
+			let buf: List[U8] = []
+			let n = match self.socket.Read(buf, if left > 16384 { 16384 } else { left }) {
+				.Ok(got) => got
+				.Err(e) => return .Err(e.ToString())
+			}
+			if n == 0 { return .Err("mongo: EOF") }
+			data.Append(String.FromBytes(buf[0..buf.Len()]))
 		}
 		.Ok(data.Build())
 	}
 
 	fun Exchange(var self, packet: String) -> bson.Document ! String {
 		let start = time.NowNanos()
+		let bytes = packet.Bytes()
 		var pos = 0
-		for pos < packet.Len() {
-			self.socket.SetWriteTimeoutMs(try Remaining(start, self.ioMs))
-			let n = try self.socket.Send(packet.Slice(pos, packet.Len()))
+		for pos < bytes.Len() {
+			self.socket.SetWriteTimeout(time.Duration.FromMillis(try Remaining(start, self.ioMs)))
+			let n = match self.socket.Write(bytes[pos..bytes.Len()]) {
+				.Ok(sent) => sent
+				.Err(e) => return .Err(e.ToString())
+			}
 			if n < 1 { return .Err("mongo: short write") }
 			pos += n
 		}

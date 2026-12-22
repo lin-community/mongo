@@ -61,11 +61,7 @@ def Credentials {
 			.Ok(bs) => bs
 			.Err(e) => return .Err("scram: random nonce failed: " + e.ToString())
 		}
-		let sb = StringBuilder.New()
-		for i in 0..raw.Len() {
-			sb.AppendByte(raw[i])
-		}
-		.Ok(self.Begin(encoding.Base64Encode(sb.Build())))
+		.Ok(self.Begin(encoding.Base64Encode(raw[0..raw.Len()])))
 	}
 
 	// A one-entry cache belongs to one username and password. Never share it across clients.
@@ -91,11 +87,11 @@ def First {
 	pub fun Respond(self, challenge: String) -> Proof ! String {
 		if challenge.Len() > 4096 { return .Err("scram: challenge size") }
 		let items = challenge.Split(",")
-		if items.Len() != 3 || items[0].IndexOf("r=") != 0 || items[1].IndexOf("s=") != 0 || items[2].IndexOf("i=") != 0 {
+		if items.Len() != 3 || !items[0].StartsWith("r=") || !items[1].StartsWith("s=") || !items[2].StartsWith("i=") {
 			return .Err("scram: invalid challenge")
 		}
 		let nonce = items[0].Slice(2, items[0].Len())
-		if nonce.Len() <= self.nonce.Len() || nonce.IndexOf(self.nonce) != 0 {
+		if nonce.Len() <= self.nonce.Len() || !nonce.StartsWith(self.nonce) {
 			return .Err("scram: invalid server nonce")
 		}
 		for i in 0..nonce.Len() {
@@ -104,10 +100,14 @@ def First {
 			}
 		}
 		let rawSalt = items[1].Slice(2, items[1].Len())
-		let salt = try encoding.Base64Decode(rawSalt)
-		if salt.Len() == 0 || encoding.Base64Encode(salt) != rawSalt {
+		let saltBytes = match encoding.Base64Decode(rawSalt) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e.ToString())
+		}
+		if saltBytes.Len() == 0 || encoding.Base64Encode(saltBytes[0..saltBytes.Len()]) != rawSalt {
 			return .Err("scram: invalid salt")
 		}
+		let salt = String.FromBytes(saltBytes[0..saltBytes.Len()])
 		let count = items[2].Slice(2, items[2].Len())
 		let rounds = I64.Parse(count) ?? 0
 		if rounds < 4096 || rounds > 100000 || I64ToString(rounds) != count {
@@ -120,20 +120,22 @@ def First {
 		let signature = Key(Digest(client)).Sum(signed)
 		let server = Key(salted).Sum("Server Key")
 		let expected = Key(server).Sum(signed)
-		let encoded = encoding.Base64Encode(Xor32(client, signature))
+		let encoded = encoding.Base64Encode(Xor32(client, signature).Bytes())
 		.Ok(Proof{ response: last + ",p=" + encoded; expected: expected })
 	}
 }
 
 def Proof {
 	pub fun Verify(self, final: String) -> Bool {
-		if final.Len() != 46 || final.IndexOf("v=") != 0 { return false }
+		if final.Len() != 46 || !final.StartsWith("v=") { return false }
 		let encoded = final.Slice(2, final.Len())
-		let given = encoding.Base64Decode(encoded) ?? ""
-		if given.Len() != 32 || encoding.Base64Encode(given) != encoded { return false }
+		let given = encoding.Base64Decode(encoded).Ok() ?? []
+		if given.Len() != 32 || encoding.Base64Encode(given[0..given.Len()]) != encoded {
+			return false
+		}
 		var diff: U8 = 0
 		for i in 0..32 {
-			diff |= self.expected.ByteAt(i) ^ given.ByteAt(i)
+			diff |= self.expected.ByteAt(i) ^ given[i]
 		}
 		diff == 0
 	}

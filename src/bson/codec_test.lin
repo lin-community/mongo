@@ -3,7 +3,7 @@ import std.encoding
 
 fun RoundTrip(t: ^testing.Test) -> Unit ! String {
 	let hello = D().Str("hello", "world")
-	t.Equal(encoding.HexEncode(try Encode(hello)), "160000000268656c6c6f0006000000776f726c640000")
+	t.Equal(encoding.HexEncode((try Encode(hello)).Bytes()), "160000000268656c6c6f0006000000776f726c640000")
 	let nested: List[Value] = [.Null, .Int32(7), .Object(hello)]
 	let detail = D().Long("number", 9007199254740993).Str("字", "中\0文").BoolVal("active", true)
 	let doc = D().Doc("details", detail).ArrayOf("list", nested).Int("int", -42)
@@ -50,7 +50,8 @@ fun TestBsonWireTypes(t: ^testing.Test) {
 fun TestBsonMalformedAndLimits(t: ^testing.Test) {
 	let invalid = ["050000000000", "0500000001", "ffffffff00", "0a000000080000000000", "090000000862000200", "0d000000027800010000007800", "0f0000000461000700000000000000", "0b0000000a61000a610000", "10000000046100080000000a31000000", "0e00000002730002000000ff0000"]
 	for raw in invalid {
-		let data = encoding.HexDecode(raw) ?? ""
+		let rawBytes = encoding.HexDecode(raw).Ok() ?? []
+		let data = String.FromBytes(rawBytes[0..rawBytes.Len()])
 		if let .Ok(_) = Decode(data) {
 			t.Error("accepted " + raw)
 		}

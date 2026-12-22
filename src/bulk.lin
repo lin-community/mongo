@@ -41,7 +41,7 @@ fun WriteBatchAt(db: String, writes: List[Write], start: I64, server: ServerInfo
 			.Insert(name, _) => name
 			.UpdateOne(name, _, _) => name
 		}
-		if collection.Len() == 0 || collection.IndexOf("\0") >= 0 {
+		if collection.Len() == 0 || collection.IndexOf("\0") != .None {
 			return .Err(Failure(.Invalid, "mongo: invalid bulk collection"))
 		}
 		let index = indices.Get(collection) ?? indices.Len()

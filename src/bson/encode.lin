@@ -6,7 +6,7 @@ fun SortedFlags(flags: String) -> String ! String {
 	let b = StringBuilder.New()
 	for i in 0..known.Len() {
 		let flag = known.Slice(i, i + 1)
-		if flags.IndexOf(flag) >= 0 {
+		if flags.IndexOf(flag) != .None {
 			b.Append(flag)
 		}
 	}
@@ -75,7 +75,7 @@ def Encoder {
 	}
 
 	fun CString(var self, s: String) -> Unit ! String {
-		if self.measuring && (s.IndexOf("\0") >= 0 || !s.IsValidUtf8()) {
+		if self.measuring && (s.IndexOf("\0") != .None || !s.IsValidUtf8()) {
 			return .Err("bson: invalid cstring")
 		}
 		self.Raw(s)

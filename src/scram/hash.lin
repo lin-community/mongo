@@ -2,9 +2,10 @@
 import std.hash
 
 fun Digest(input: String) -> String {
+	let d = hash.Sha256(input.Bytes())
 	let b = StringBuilder.New()
-	for x in hash.Sha256Bytes(input) {
-		b.AppendByte(x)
+	for i in 0..32 {
+		b.AppendByte(d[i])
 	}
 	b.Build()
 }

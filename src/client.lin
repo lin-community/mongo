@@ -113,13 +113,16 @@ def Client {
 				return .Err(Failure(.Connect, e))
 			}
 		}
-		let ip = match net.ResolveHost(self.options.host) {
-			.Ok(addr) => addr
+		let addrs = match net.Resolve(self.options.host) {
+			.Ok(list) => list
 			.Err(_) => {
 				return .Err(Failure(.Connect, "mongo: resolve host failed"))
 			}
 		}
-		var socket = match net.TcpStream.Connect(ip, self.options.port) {
+		if addrs.Len() == 0 {
+			return .Err(Failure(.Connect, "mongo: resolve host failed"))
+		}
+		var socket = match net.TcpStream.Connect(net.SocketAddr.New(addrs[0], self.options.port as U16)) {
 			.Ok(stream) => stream
 			.Err(_) => {
 				return .Err(Failure(.Connect, "mongo: connect failed"))
@@ -264,7 +267,7 @@ fun Validate(cmd: bson.Document, tx: Bool) -> Unit ! Error {
 	if cmd.fields.Len() == 0 {
 		return .Err(Failure(.Invalid, "mongo: empty command"))
 	}
-	let op = cmd.fields[0].name.ToLower()
+	let op = cmd.fields[0].name.ToAsciiLower()
 	match op {
 		"saslstart" | "saslcontinue" | "authenticate" | "logout" | "committransaction" | "aborttransaction" | "endsessions" | "bulkwrite" => {
 			return .Err(Failure(.Invalid, "mongo: reserved command"))
