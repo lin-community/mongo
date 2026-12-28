@@ -1,0 +1,155 @@
+@file:When(BuildTarget.IS_TEST)
+
+import mongo.bson
+import std.testing
+
+fun MakeBenchSmallDoc() -> bson.Document {
+	bson.D().Str("hello", "world").Int("code", 200).BoolVal("ok", true)
+}
+
+fun MakeBenchNestedDoc() -> bson.Document {
+	let items: List[bson.Value] = [
+		.Int32(1),
+		.Int32(2),
+		.Text("alpha-beta-gamma"),
+		.Object(bson.D().Str("k", "v").Long("ts", 1700000000000)),
+		.Boolean(true),
+		.Null,
+	]
+	let meta = bson.D()
+		.Str("region", "us-east-1")
+		.Str("service", "orders-api")
+		.Long("version", 42)
+		.BoolVal("verified", true)
+	let doc = bson.D()
+		.Str("id", "ord_01J9Z3X4Y5W6V7U8T9S0R1Q2P3")
+		.Str("customer", "alice@example.com")
+		.Int("status", 2)
+		.Long("totalCents", 129950)
+		.Doc("meta", meta)
+		.ArrayOf("items", items)
+	_ = doc.Add("discount", .Double(0.125))
+		.Add("stamp", .Timestamp(1700000000 as U32, 7 as U32))
+		.Add("payload", .Binary(0 as U8, "0123456789abcdef0123456789abcdef"))
+	doc
+}
+
+fun MakeBenchArray64Doc() -> bson.Document {
+	let items: List[bson.Value] = List[bson.Value].WithCapacity(64)
+	var i: I64 = 0
+	for i < 64 {
+		if i % 3 == 0 {
+			items.Push(.Text("entry-payload-0123456789abcdef"))
+		} else if i % 3 == 1 {
+			items.Push(.Int64(i * 1000003))
+		} else {
+			items.Push(.Object(bson.D().Int("idx", i as I32).BoolVal("flag", i % 2 == 0)))
+		}
+		i += 1
+	}
+	bson.D().Str("collection", "events").ArrayOf("batch", items)
+}
+
+@Bench
+fun BenchBsonEncodeSmallDoc(b: ^testing.Bench) {
+	let doc = MakeBenchSmallDoc()
+	let wire = bson.Encode(doc) ?? ""
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		match bson.Encode(doc) {
+			.Ok(s) => b.Keep(s.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchBsonDecodeSmallDoc(b: ^testing.Bench) {
+	let doc = MakeBenchSmallDoc()
+	let wire = bson.Encode(doc) ?? ""
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		match bson.Decode(wire) {
+			.Ok(d) => b.Keep(d.fields.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchBsonEncodeNestedDoc(b: ^testing.Bench) {
+	let doc = MakeBenchNestedDoc()
+	let wire = bson.Encode(doc) ?? ""
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		match bson.Encode(doc) {
+			.Ok(s) => b.Keep(s.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchBsonDecodeNestedDoc(b: ^testing.Bench) {
+	let doc = MakeBenchNestedDoc()
+	let wire = bson.Encode(doc) ?? ""
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		match bson.Decode(wire) {
+			.Ok(d) => b.Keep(d.fields.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchBsonEncodeArray64(b: ^testing.Bench) {
+	let doc = MakeBenchArray64Doc()
+	let wire = bson.Encode(doc) ?? ""
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		match bson.Encode(doc) {
+			.Ok(s) => b.Keep(s.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchBsonDecodeArray64(b: ^testing.Bench) {
+	let doc = MakeBenchArray64Doc()
+	let wire = bson.Encode(doc) ?? ""
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		match bson.Decode(wire) {
+			.Ok(d) => b.Keep(d.fields.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchOpMsgPacketEncode(b: ^testing.Bench) {
+	let doc = MakeBenchNestedDoc().Str("$db", "benchdb")
+	let probe = Packet(doc, 42, 16777216, "") ?? ""
+	b.SetBytes(probe.Len())
+	b.Iter { =>
+		match Packet(doc, 42, 16777216, "") {
+			.Ok(pkt) => b.Keep(pkt.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchOpMsgCheckHeader(b: ^testing.Bench) {
+	let head = bson.Little32(256 as I32) + bson.Little32(7 as I32) + bson.Little32(42 as I32) +
+		bson.Little32(2013 as I32) + bson.Little32(0 as I32) + "\0"
+	b.SetBytes(head.Len())
+	b.Iter { =>
+		match CheckHeader(head, 42) {
+			.Ok(n) => b.Keep(n)
+			.Err(_) => b.Keep(0)
+		}
+	}
+}

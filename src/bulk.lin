@@ -26,7 +26,18 @@ struct WriteBatch {
 
 // OP_MSG kind 1. The size includes itself and the NUL-terminated identifier.
 fun Sequence(name: String, bytes: String) -> String {
-	"\x01" + bson.Little32((5 + name.Len() + bytes.Len()) as I32) + name + "\0" + bytes
+	let seqSize = (5 + name.Len() + bytes.Len()) as U32
+	let buf = List[U8].WithCapacity(6 + name.Len() + bytes.Len())
+	buf.Push(1u8)
+	AppendU32LE(buf, seqSize)
+	if name.Len() > 0 {
+		buf.AppendSlice(name.Bytes())
+	}
+	buf.Push(0u8)
+	if bytes.Len() > 0 {
+		buf.AppendSlice(bytes.Bytes())
+	}
+	String.FromBytes(buf.AsSlice())
 }
 
 fun WriteBatchAt(db: String, writes: List[Write], start: I64, server: ServerInfo) -> WriteBatch ! Error {

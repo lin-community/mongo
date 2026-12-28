@@ -1,4 +1,5 @@
 //! Strict, uncompressed OP_MSG, one body, optional document sequences, one reader per socket.
+import core.mem
 import std.net
 import std.time
 import mongo.bson
@@ -32,28 +33,63 @@ fun EncodeDocument(doc: bson.Document, maxBytes: I64) -> String ! Error {
 	}
 }
 
+fun AppendU32LE(buf: List[U8], v: U32) {
+	buf.Push((v & 0xFFu32) as U8)
+	buf.Push(((v >> 8u32) & 0xFFu32) as U8)
+	buf.Push(((v >> 16u32) & 0xFFu32) as U8)
+	buf.Push(((v >> 24u32) & 0xFFu32) as U8)
+}
+
 fun Packet(body: bson.Document, id: I64, maxBytes: I64, sequences: String) -> String ! Error {
 	let data = try EncodeDocument(body, maxBytes)
-	let size = bson.Little32((data.Len() + sequences.Len() + 21) as I32)
-	let header = size + bson.Little32(id as I32) + bson.Little32(0) + bson.Little32(OP_MSG as I32)
-	.Ok(header + "\0\0\0\0\0" + data + sequences)
+	let totalLen = 21 + data.Len() + sequences.Len()
+	let buf = List[U8].WithCapacity(totalLen)
+	AppendU32LE(buf, totalLen as U32)
+	AppendU32LE(buf, id as U32)
+	AppendU32LE(buf, 0u32)
+	AppendU32LE(buf, OP_MSG as U32)
+	AppendU32LE(buf, 0u32)
+	buf.Push(0u8)
+	if data.Len() > 0 {
+		buf.AppendSlice(data.Bytes())
+	}
+	if sequences.Len() > 0 {
+		buf.AppendSlice(sequences.Bytes())
+	}
+	.Ok(String.FromBytes(buf.AsSlice()))
 }
 
 fun CheckHeader(head: String, expected: I64) -> I64 ! String {
-	if head.Len() != 21 {
+	let raw = head.Bytes()
+	if raw.Len() != 21 {
 		return .Err("mongo: truncated header")
 	}
-	let size = try bson.Read32(head, 0)
+	// SAFETY: `raw.Len() == 21` guarantees offsets 0, 8, 12, 16 have >= 4 readable bytes and offset 20 is in bounds.
+	var size: I64 = 0
+	var replyTo: I64 = 0
+	var opcode: I64 = 0
+	var flags: I64 = 0
+	var section: U8 = 0u8
+	fixed (raw) {
+		unsafe {
+			let p = raw.AsPtr()
+			size = mem.ReadUnaligned[U32](p as *U32) as I32 as I64
+			replyTo = mem.ReadUnaligned[U32]((p + 8) as *U32) as I32 as I64
+			opcode = mem.ReadUnaligned[U32]((p + 12) as *U32) as I32 as I64
+			flags = mem.ReadUnaligned[U32]((p + 16) as *U32) as I32 as I64
+			section = *(p + 20)
+		}
+	}
 	if size < 26 || size > MAX_REPLY {
 		return .Err("mongo: invalid length")
 	}
-	if try bson.Read32(head, 8) != expected {
+	if replyTo != expected {
 		return .Err("mongo: wrong response id")
 	}
-	if try bson.Read32(head, 12) != OP_MSG {
+	if opcode != OP_MSG {
 		return .Err("mongo: wrong opcode")
 	}
-	if try bson.Read32(head, 16) != 0 || head.ByteAt(20) != 0 {
+	if flags != 0 || section != 0u8 {
 		return .Err("mongo: unsupported flags or section")
 	}
 	.Ok(size - 21)
@@ -69,21 +105,22 @@ fun Remaining(begin: I64, ms: I64) -> I64 ! String {
 
 def Connection {
 	fun Read(var self, count: I64, start: I64) -> String ! String {
-		let data = StringBuilder.New()
-		for data.Len() < count {
-			let left = count - data.Len()
+		if count < 0 {
+			return .Err("mongo: invalid read size")
+		}
+		let out = List[U8].WithCapacity(count)
+		for out.Len() < count {
+			let left = count - out.Len()
 			self.socket.SetReadTimeout(time.Duration.FromMillis(try Remaining(start, self.ioMs)))
-			let buf: List[U8] = []
-			let n = match self.socket.Read(buf, if left > 16384 { 16384 } else { left }) {
+			let n = match self.socket.Read(out, if left > 16384 { 16384 } else { left }) {
 				.Ok(got) => got
 				.Err(e) => return .Err(e.ToString())
 			}
 			if n == 0 {
 				return .Err("mongo: EOF")
 			}
-			data.Append(String.FromBytes(buf[0..buf.Len()]))
 		}
-		.Ok(data.Build())
+		.Ok(String.FromBytes(out.AsSlice()))
 	}
 
 	fun Exchange(var self, packet: String) -> bson.Document ! String {

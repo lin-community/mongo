@@ -1,4 +1,8 @@
-//! Read the integer byte order explicitly, including on unaligned slices.
+//! Read and write integer byte order explicitly with overflow-safe subtraction bounds.
+import core.bits
+import core.mem
+import core.simd
+
 pub struct Limits {
 	pub bytes: I64 = 16777216
 	pub depth: I64 = 64
@@ -13,40 +17,195 @@ def Limits {
 	}
 }
 
-fun Pack(value: I64, n: I64) -> String {
-	let b = StringBuilder.New()
-	for i in 0..n {
-		b.AppendByte((value >> (i * 8)) as U8)
-	}
-	b.Build()
-}
-
 pub fun Little32(v: I32) -> String {
-	Pack(v as I64, 4)
+	var raw: Array[U8, 4] = Array[U8, 4].Zero()
+	let u = v as U32
+	raw[0] = (u & 0xFFu32) as U8
+	raw[1] = ((u >> 8u32) & 0xFFu32) as U8
+	raw[2] = ((u >> 16u32) & 0xFFu32) as U8
+	raw[3] = ((u >> 24u32) & 0xFFu32) as U8
+	String.FromBytes(raw.AsSlice())
 }
 
-fun Unpack(input: String, offset: I64, n: I64) -> I64 {
-	var bits: I64 = 0
-	for i in 0..n {
-		bits |= (input.ByteAt(offset + i) as I64) << (i * 8)
+@Inline
+fun ReadU32LEAt(raw: Slice[U8], at: I64) -> U32 {
+	if at < 0 || raw.Len() - at < 4 {
+		panic "bson: ReadU32LEAt out of bounds"
 	}
-	bits
+	// SAFETY: overflow-safe subtraction check above guarantees 4 readable bytes at `at`.
+	fixed (raw) {
+		unsafe {
+			mem.ReadUnaligned[U32]((raw.AsPtr() + at) as *U32)
+		}
+	}
+}
+
+@Inline
+fun ReadU64LEAt(raw: Slice[U8], at: I64) -> U64 {
+	if at < 0 || raw.Len() - at < 8 {
+		panic "bson: ReadU64LEAt out of bounds"
+	}
+	// SAFETY: overflow-safe subtraction check above guarantees 8 readable bytes at `at`.
+	fixed (raw) {
+		unsafe {
+			mem.ReadUnaligned[U64]((raw.AsPtr() + at) as *U64)
+		}
+	}
+}
+
+@Inline
+fun PushU32LE(buf: List[U8], v: U32) {
+	let old = buf.Len()
+	buf.Reserve(4)
+	// SAFETY: Reserve(4) guarantees capacity >= old + 4; all 4 bytes are overwritten immediately.
+	unsafe {
+		buf.SetLen(old + 4)
+	}
+	let s = buf.AsSlice()
+	fixed (s) {
+		unsafe {
+			mem.WriteUnaligned[U32]((s.AsPtr() + old) as *U32, v)
+		}
+	}
+}
+
+@Inline
+fun PushU64LE(buf: List[U8], v: U64) {
+	let old = buf.Len()
+	buf.Reserve(8)
+	// SAFETY: Reserve(8) guarantees capacity >= old + 8; all 8 bytes are overwritten immediately.
+	unsafe {
+		buf.SetLen(old + 8)
+	}
+	let s = buf.AsSlice()
+	fixed (s) {
+		unsafe {
+			mem.WriteUnaligned[U64]((s.AsPtr() + old) as *U64, v)
+		}
+	}
+}
+
+@Inline
+fun PatchU32LE(buf: List[U8], at: I64, v: U32) {
+	if at < 0 || buf.Len() - at < 4 {
+		panic "bson: PatchU32LE out of bounds"
+	}
+	// SAFETY: overflow-safe subtraction check above guarantees 4 writable bytes at `at`.
+	let s = buf.AsSlice()
+	fixed (s) {
+		unsafe {
+			mem.WriteUnaligned[U32]((s.AsPtr() + at) as *U32, v)
+		}
+	}
 }
 
 pub fun Read32(input: String, at: I64) -> I64 ! String {
-	if at < 0 || at > input.Len() - 4 {
+	let raw = input.Bytes()
+	if at < 0 || raw.Len() - at < 4 {
 		return .Err("bson: truncated int32")
 	}
-	.Ok(Unpack(input, at, 4) as I32 as I64)
+	// SAFETY: overflow-safe subtraction check above guarantees 4 readable bytes at `at`.
+	fixed (raw) {
+		unsafe {
+			.Ok(mem.ReadUnaligned[U32]((raw.AsPtr() + at) as *U32) as I32 as I64)
+		}
+	}
 }
 
-// Reinterpret a local aligned 64-bit scalar. No access to untrusted pointers.
+/// Scans `raw[start..end]` for the first NUL byte (`0x00`), returning `(nulIndex, allAsciiBeforeNul)`.
+/// Returns `(-1, allAscii)` when no NUL byte is present.
+fun ScanCStringAscii(raw: Slice[U8], start: I64, end: I64) -> struct(I64, Bool) {
+	if start < 0 || end < start || end > raw.Len() {
+		return .(-1, true)
+	}
+	var allAscii = true
+	var i = start
+	// SAFETY: `0 <= start <= i <= end <= raw.Len()`; SIMD loads check `end - i >= 16`.
+	fixed (raw) {
+		unsafe {
+			let p = raw.AsPtr()
+			if end - i >= 16 {
+				let zeroVec = simd.U8x16.Zero()
+				let hiVec = simd.U8x16.Splat(0x80u8)
+				for end - i >= 16 {
+					let v = simd.U8x16.Load(p + i)
+					let nulMask = v.EqMask(zeroVec)
+					if nulMask != 0u32 {
+						let off = bits.TrailingZeros32(nulMask)
+						let stop = i + off
+						var k = i
+						for k < stop {
+							if (*(p + k) & 0x80u8) != 0u8 {
+								allAscii = false
+								break
+							}
+							k += 1
+						}
+						return .(stop, allAscii)
+					}
+					if allAscii && (v & hiVec).EqMask(zeroVec) != 0xFFFFu32 {
+						allAscii = false
+					}
+					i += 16
+				}
+			}
+			for i < end {
+				let b = *(p + i)
+				if b == 0u8 {
+					return .(i, allAscii)
+				}
+				if (b & 0x80u8) != 0u8 {
+					allAscii = false
+				}
+				i += 1
+			}
+		}
+	}
+	.(-1, allAscii)
+}
+
+/// Returns `true` if every byte in `raw[start..end]` is 7-bit ASCII (`< 0x80`).
+fun IsAsciiRange(raw: Slice[U8], start: I64, end: I64) -> Bool {
+	if start < 0 || end < start || end > raw.Len() {
+		return false
+	}
+	var i = start
+	// SAFETY: `0 <= start <= i <= end <= raw.Len()`; SIMD loads check `end - i >= 16`.
+	fixed (raw) {
+		unsafe {
+			let p = raw.AsPtr()
+			if end - i >= 16 {
+				let zeroVec = simd.U8x16.Zero()
+				let hiVec = simd.U8x16.Splat(0x80u8)
+				for end - i >= 16 {
+					let v = simd.U8x16.Load(p + i)
+					if (v & hiVec).EqMask(zeroVec) != 0xFFFFu32 {
+						return false
+					}
+					i += 16
+				}
+			}
+			for i < end {
+				if (*(p + i) & 0x80u8) != 0u8 {
+					return false
+				}
+				i += 1
+			}
+		}
+	}
+	true
+}
+
+@Inline
 fun Bits(value: F64) -> I64 {
-	var local = value
-	unsafe *(&local as *I64)
+	unsafe {
+		mem.BitCast[I64, F64](value)
+	}
 }
 
-fun Real(bits: I64) -> F64 {
-	var local = bits
-	unsafe *(&local as *F64)
+@Inline
+fun Real(bitsVal: I64) -> F64 {
+	unsafe {
+		mem.BitCast[F64, I64](bitsVal)
+	}
 }

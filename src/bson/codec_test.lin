@@ -91,3 +91,75 @@ fun TestBsonMalformedAndLimits(t: ^testing.Test) {
 		}
 	}
 }
+
+@Test
+fun TestBsonBoundaryLengthsAndAdversarial(t: ^testing.Test) {
+	// Exercise 0/1/7/8/15/16/17B SIMD/unaligned boundaries for keys, ASCII/UTF-8 strings, and arrays.
+	let lengths = [0, 1, 7, 8, 15, 16, 17, 31, 32, 33]
+	let doc = D()
+	for idx in 0..lengths.Len() {
+		let n = lengths[idx]
+		let sb = StringBuilder.WithCapacity(n)
+		for j in 0..n {
+			sb.AppendByte((b'a' as I64 + j % 26) as U8)
+		}
+		let val = sb.Build()
+		_ = doc.Str("k" + idx.ToString() + "_" + val, val)
+	}
+	// Add >8 fields plus a non-ASCII UTF-8 field crossing the 16-byte SIMD lane boundary.
+	_ = doc.Str("utf8_cross_16_bytes_boundary_字", "0123456789abcdef中文测试")
+	// Add a 105-element array to exercise 1/2/3-digit canonical array index encoding and decoding.
+	let arr: List[Value] = List[Value].WithCapacity(105)
+	for i in 0..105 {
+		arr.Push(.Int32(i as I32))
+	}
+	_ = doc.ArrayOf("big_arr", arr)
+	let encoded = Encode(doc) ?? ""
+	t.Assert(encoded.Len() > 0)
+	let decoded = Decode(encoded) ?? D()
+	t.Equal(decoded.fields.Len(), doc.fields.Len())
+	t.Equal(decoded.Text("utf8_cross_16_bytes_boundary_字") ?? "", "0123456789abcdef中文测试")
+	let decodedArr = decoded.Items("big_arr") ?? []
+	t.Equal(decodedArr.Len(), 105)
+	// Duplicate key in a >8 field document must still be rejected on both encode and decode.
+	let dup = D()
+	for i in 0..10 {
+		_ = dup.Int("field_" + i.ToString(), i as I32)
+	}
+	_ = dup.Int("field_9", 99)
+	if let .Ok(_) = Encode(dup) {
+		t.Error("duplicate key in >8 field doc accepted")
+	}
+	// Invalid UTF-8 after 16 ASCII bytes must be rejected in both CString and Text.
+	let badUtf8 = String.FromBytes([
+		b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b', b'c', b'd', b'e',
+		b'f', 0xFFu8,
+	])
+	if let .Ok(_) = Encode(D().Str("k", badUtf8)) {
+		t.Error("invalid UTF-8 text beyond 16B accepted")
+	}
+	if let .Ok(_) = Encode(D().Int(badUtf8, 1)) {
+		t.Error("invalid UTF-8 key beyond 16B accepted")
+	}
+	// Embedded NUL after 16 bytes in key must be rejected.
+	let badKey = "0123456789abcdef\0tail"
+	if let .Ok(_) = Encode(D().Int(badKey, 1)) {
+		t.Error("NUL byte in key beyond 16B accepted")
+	}
+	// Regex flags sorting and duplicate/invalid flag rejection.
+	let rxDoc = D().Add("rx", .Regex("^abc$", "xim"))
+	let rxEnc = Encode(rxDoc) ?? ""
+	let rxDec = Decode(rxEnc) ?? D()
+	if let .Some(.Regex(p, f)) = rxDec.Get("rx") {
+		t.Equal(p, "^abc$")
+		t.Equal(f, "imx")
+	} else {
+		t.Error("regex round-trip failed")
+	}
+	if let .Ok(_) = Encode(D().Add("rx", .Regex("a", "ii"))) {
+		t.Error("duplicate regex flag accepted")
+	}
+	if let .Ok(_) = Encode(D().Add("rx", .Regex("a", "iz"))) {
+		t.Error("unknown regex flag accepted")
+	}
+}
