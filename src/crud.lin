@@ -2,7 +2,9 @@
 import mongo.bson
 
 fun First(rows: List[bson.Document]) -> ?bson.Document {
-	if rows.Len() == 0 { return .None }
+	if rows.Len() == 0 {
+		return .None
+	}
 	.Some(rows[0])
 }
 
@@ -10,8 +12,18 @@ fun InsertCmd(collection: String, data: bson.Document) -> bson.Document {
 	bson.D().Str("insert", collection).ArrayOf("documents", [bson.Value.Object(data)])
 }
 
-fun UpdateCmd(collection: String, filter: bson.Document, change: bson.Document, upsert: Bool, multi: Bool) -> bson.Document {
-	let op = bson.D().Doc("q", filter).Doc("u", change).BoolVal("upsert", upsert).BoolVal("multi", multi)
+fun UpdateCmd(
+	collection: String,
+	filter: bson.Document,
+	change: bson.Document,
+	upsert: Bool,
+	multi: Bool,
+) -> bson.Document {
+	let op = bson.D()
+		.Doc("q", filter)
+		.Doc("u", change)
+		.BoolVal("upsert", upsert)
+		.BoolVal("multi", multi)
 	bson.D().Str("update", collection).ArrayOf("updates", [bson.Value.Object(op)])
 }
 
@@ -22,16 +34,31 @@ fun DeleteCmd(collection: String, filter: bson.Document) -> bson.Document {
 
 fun Affected(response: bson.Document) -> I64 ! Error {
 	let n = response.Number("n") ?? -1
-	if n < 0 { return .Err(Failure(.Uncertain, "mongo: missing write count")) }
+	if n < 0 {
+		return .Err(Failure(.Uncertain, "mongo: missing write count"))
+	}
 	.Ok(n)
 }
 
 def Client {
-	pub fun Find(self, collection: String, filter: bson.Document, sort: bson.Document, limit: I64) -> List[bson.Document] ! Error {
+	pub fun Find(
+		self,
+		collection: String,
+		filter: bson.Document,
+		sort: bson.Document,
+		limit: I64,
+	) -> List[bson.Document] ! Error {
 		let request = try FindCmd(collection, filter, sort, limit)
-		let find: (^Connection, CommandFn) -> List[bson.Document] ! Error = (conn, run) => Collect(conn, run, (cmd) => {
-			_ = run(cmd)
-		}, collection, request, limit)
+		let find: (^Connection, CommandFn) -> List[bson.Document] ! Error = (conn, run) => Collect(
+			conn,
+			run,
+			cmd => {
+				_ = run(cmd)
+			},
+			collection,
+			request,
+			limit,
+		)
 		Standalone[List[bson.Document]](self, find)
 	}
 
@@ -45,11 +72,19 @@ def Client {
 	}
 
 	pub fun Insert(self, collection: String, data: bson.Document) -> Unit ! Error {
-		if try self.Write(InsertCmd(collection, data)) != 1 { return .Err(Protocol()) }
+		if try self.Write(InsertCmd(collection, data)) != 1 {
+			return .Err(Protocol())
+		}
 		.Ok(.())
 	}
 
-	pub fun Update(self, collection: String, filter: bson.Document, change: bson.Document, upsert: Bool) -> I64 ! Error {
+	pub fun Update(
+		self,
+		collection: String,
+		filter: bson.Document,
+		change: bson.Document,
+		upsert: Bool,
+	) -> I64 ! Error {
 		self.Write(UpdateCmd(collection, filter, change, upsert, false))
 	}
 
@@ -65,7 +100,13 @@ def Client {
 }
 
 def Tx {
-	pub fun Find(self, collection: String, filter: bson.Document, sort: bson.Document, limit: I64) -> List[bson.Document] ! Error {
+	pub fun Find(
+		self,
+		collection: String,
+		filter: bson.Document,
+		sort: bson.Document,
+		limit: I64,
+	) -> List[bson.Document] ! Error {
 		let request = try FindCmd(collection, filter, sort, limit)
 		let run: CommandFn = (cmd) => self.Command(cmd)
 		let kill: (bson.Document) -> Unit = (cmd) => { self.KillCursorRaw(cmd) }
@@ -89,7 +130,13 @@ def Tx {
 		.Ok(.())
 	}
 
-	pub fun Update(self, collection: String, filter: bson.Document, change: bson.Document, upsert: Bool) -> I64 ! Error {
+	pub fun Update(
+		self,
+		collection: String,
+		filter: bson.Document,
+		change: bson.Document,
+		upsert: Bool,
+	) -> I64 ! Error {
 		Affected(try self.Command(UpdateCmd(collection, filter, change, upsert, false)))
 	}
 

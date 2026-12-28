@@ -38,22 +38,34 @@ pub struct PoolStats {
 }
 
 fun ValidDatabase(value: String) -> Bool {
-	if value.Len() < 1 || value.Len() > 63 { return false }
+	if value.Len() < 1 || value.Len() > 63 {
+		return false
+	}
 	for i in 0..value.Len() {
 		let c = value.ByteAt(i)
-		if c >= b'a' && c <= b'z' { continue }
-		if c >= b'A' && c <= b'Z' { continue }
-		if c >= b'0' && c <= b'9' { continue }
-		if c != b'_' && c != b'-' { return false }
+		if c >= b'a' && c <= b'z' {
+			continue
+		}
+		if c >= b'A' && c <= b'Z' {
+			continue
+		}
+		if c >= b'0' && c <= b'9' {
+			continue
+		}
+		if c != b'_' && c != b'-' {
+			return false
+		}
 	}
 	true
 }
 
 pub fun Open(options: Options) -> Client ! Error {
-	if !ValidDatabase(options.database) || !ValidDatabase(options.authDb) || options.host == "" || options.port < 1 || options.port > 65535 {
+	if !ValidDatabase(options.database) || !ValidDatabase(options.authDb) ||
+			options.host == "" || options.port < 1 || options.port > 65535 {
 		return .Err(Failure(.Invalid, "mongo: invalid endpoint or database"))
 	}
-	if options.poolSize < 1 || options.poolSize > 1024 || options.ioMs < 1 || options.ioMs > 86400000 || options.waitMs < 0 || options.idleMs < 0 {
+	if options.poolSize < 1 || options.poolSize > 1024 || options.ioMs < 1 ||
+			options.ioMs > 86400000 || options.waitMs < 0 || options.idleMs < 0 {
 		return .Err(Failure(.Invalid, "mongo: invalid pool options"))
 	}
 	if options.attempts < 1 || options.attempts > 32 || options.commitAttempts < 1 || options.commitAttempts > 16 {
@@ -79,7 +91,7 @@ pub fun Open(options: Options) -> Client ! Error {
 }
 
 fun UuidV4() -> String ! String {
-	let raw = match rand.RandomBytes(16) {
+	let raw = match rand.Bytes(16) {
 		.Ok(bs) => bs
 		.Err(e) => return .Err("mongo: random session id failed: " + e.ToString())
 	}
@@ -87,10 +99,10 @@ fun UuidV4() -> String ! String {
 	for i in 0..16 {
 		var b = raw[i]
 		if i == 6 {
-			b = b & 15 | 64
+			b = (b & 15) | 64
 		}
 		if i == 8 {
-			b = b & 63 | 128
+			b = (b & 63) | 128
 		}
 		out.AppendByte(b)
 	}
@@ -150,7 +162,9 @@ def Client {
 				.Full => {}
 			}
 			let left = self.options.waitMs - time.ElapsedNanos(start) / 1000000
-			if left <= 0 { break }
+			if left <= 0 {
+				break
+			}
 			let wait = if left < delay { left } else { delay }
 			time.SleepMillis(wait)
 			if delay < 8 {
@@ -238,9 +252,17 @@ def Client {
 }
 
 fun Standalone[T](client: Client, action: (^Connection, CommandFn) -> T ! Error) -> T ! Error {
-	let begin = if client.includeCommands { time.NowNanos() } else { 0 }
+	let begin = if client.includeCommands {
+		time.NowNanos()
+	} else {
+		0
+	}
 	let conn = try client.Borrow()
-	let acquired = if client.includeCommands { time.NowNanos() } else { 0 }
+	let acquired = if client.includeCommands {
+		time.NowNanos()
+	} else {
+		0
+	}
 	let count = box 0
 	defer {
 		client.Return(conn)
@@ -269,7 +291,8 @@ fun Validate(cmd: bson.Document, tx: Bool) -> Unit ! Error {
 	}
 	let op = cmd.fields[0].name.ToAsciiLower()
 	match op {
-		"saslstart" | "saslcontinue" | "authenticate" | "logout" | "committransaction" | "aborttransaction" | "endsessions" | "bulkwrite" => {
+		"saslstart" | "saslcontinue" | "authenticate" | "logout" | "committransaction" |
+			"aborttransaction" | "endsessions" | "bulkwrite" => {
 			return .Err(Failure(.Invalid, "mongo: reserved command"))
 		}
 		_ => {}

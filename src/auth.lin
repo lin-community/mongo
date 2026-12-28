@@ -7,7 +7,9 @@ fun AuthFailure() -> Error {
 
 fun Payload(doc: bson.Document) -> String ! Error {
 	if let .Some(.Binary(kind, text)) = doc.Get("payload") {
-		if kind == 0 && text.Len() <= 4096 { return .Ok(text) }
+		if kind == 0 && text.Len() <= 4096 {
+			return .Ok(text)
+		}
 	}
 	.Err(AuthFailure())
 }
@@ -28,7 +30,9 @@ fun ParseHello(response: bson.Document, expectedSet: String) -> ServerInfo ! Err
 	let batch = response.Number("maxWriteBatchSize") ?? server.maxBatch
 	let bytes = response.Number("maxMessageSizeBytes") ?? server.maxMessage
 	let document = response.Number("maxBsonObjectSize") ?? server.maxBson
-	if document < 1024 || batch < 1 || bytes < 2048 { return .Err(Protocol()) }
+	if document < 1024 || batch < 1 || bytes < 2048 {
+		return .Err(Protocol())
+	}
 	if document < server.maxBson {
 		server.maxBson = document
 	}
@@ -51,7 +55,8 @@ def Connection {
 			}
 		}
 		let initial = bson.D().Int("saslStart", 1).Str("mechanism", "SCRAM-SHA-256")
-		_ = initial.Add("payload", .Binary(0, first.Message())).Doc("options", bson.D().BoolVal("skipEmptyExchange", true))
+		_ = initial.Add("payload", .Binary(0, first.Message()))
+			.Doc("options", bson.D().BoolVal("skipEmptyExchange", true))
 		let challenge = try self.Call(db, initial)
 		let id = match challenge.Get("conversationId") {
 			.Some(.Int32(n)) => n
@@ -59,7 +64,9 @@ def Connection {
 				return .Err(AuthFailure())
 			}
 		}
-		if challenge.Flag("done") ?? true { return .Err(AuthFailure()) }
+		if challenge.Flag("done") ?? true {
+			return .Err(AuthFailure())
+		}
 		let proof = match first.Respond(try Payload(challenge)) {
 			.Ok(p) => p
 			.Err(_) => {
@@ -72,7 +79,8 @@ def Connection {
 		}
 		if !(verified.Flag("done") ?? false) {
 			let end = try self.Call(db, Continue(id, ""))
-			if !(end.Flag("done") ?? false) || end.Number("conversationId") ?? -1 != id as I64 || try Payload(end) != "" {
+			if !(end.Flag("done") ?? false) ||
+					end.Number("conversationId") ?? -1 != id as I64 || try Payload(end) != "" {
 				return .Err(AuthFailure())
 			}
 		}
@@ -81,8 +89,15 @@ def Connection {
 
 	fun Handshake(var self, opts: Options, credentials: ?scram.Credentials) -> Unit ! Error {
 		let driver = bson.D().Str("name", "line-mongo").Str("version", "0.1.0")
-		let platform = if BuildTarget.OS == .Windows { "Windows" } else { "Linux" }
-		let info = bson.D().Doc("driver", driver).Doc("os", bson.D().Str("type", platform)).Str("platform", "Lin")
+		let platform = if BuildTarget.OS == .Windows {
+			"Windows"
+		} else {
+			"Linux"
+		}
+		let info = bson.D()
+			.Doc("driver", driver)
+			.Doc("os", bson.D().Str("type", platform))
+			.Str("platform", "Lin")
 		let hello = bson.D().Int("hello", 1).Doc("client", info)
 		let response = match self.Call("admin", hello) {
 			.Ok(doc) => doc

@@ -36,7 +36,9 @@ fun WriteBatchAt(db: String, writes: List[Write], start: I64, server: ServerInfo
 	var inserts = 0
 	var count = 0
 	for i in start..writes.Len() {
-		if count >= server.maxBatch { break }
+		if count >= server.maxBatch {
+			break
+		}
 		let collection = match writes[i] {
 			.Insert(name, _) => name
 			.UpdateOne(name, _, _) => name
@@ -45,10 +47,17 @@ fun WriteBatchAt(db: String, writes: List[Write], start: I64, server: ServerInfo
 			return .Err(Failure(.Invalid, "mongo: invalid bulk collection"))
 		}
 		let index = indices.Get(collection) ?? indices.Len()
-		let info = if index == indices.Len() { try EncodeDocument(bson.D().Str("ns", db + "." + collection), server.maxBson) } else { "" }
+		let info = if index == indices.Len() {
+			try EncodeDocument(bson.D().Str("ns", db + "." + collection), server.maxBson)
+		} else {
+			""
+		}
 		let op = match writes[i] {
 			.Insert(_, doc) => bson.D().Int("insert", index as I32).Doc("document", doc)
-			.UpdateOne(_, filter, update) => bson.D().Int("update", index as I32).Doc("filter", filter).Doc("updateMods", update)
+			.UpdateOne(_, filter, update) => bson.D()
+				.Int("update", index as I32)
+				.Doc("filter", filter)
+				.Doc("updateMods", update)
 		}
 		let encoded = try EncodeDocument(op, server.maxBson + 16384)
 		if ns.Len() + ops.Len() + info.Len() + encoded.Len() + BULK_OVERHEAD > server.maxMessage {
@@ -84,7 +93,9 @@ fun BulkCounts(reply: bson.Document, batch: WriteBatch, details: List[bson.Value
 			}
 		}
 	}
-	if errors != 0 || details.Len() != 0 { return .Err(Protocol()) }
+	if errors != 0 || details.Len() != 0 {
+		return .Err(Protocol())
+	}
 	let inserted = reply.Number("nInserted") ?? -1
 	let matched = reply.Number("nMatched") ?? -1
 	let modified = reply.Number("nModified") ?? -1
@@ -110,12 +121,18 @@ def Tx {
 		}
 		// Ordered + errorsOnly produces at most one entry, even if the
 		// first batch was empty. Never infer success from the top-level ok.
-		if id == 0 { return BulkCounts(reply, batch, first) }
-		if first.Len() != 0 { return .Err(Protocol()) }
+		if id == 0 {
+			return BulkCounts(reply, batch, first)
+		}
+		if first.Len() != 0 {
+			return .Err(Protocol())
+		}
 		let more = bson.D().Long("getMore", id).Str("collection", "$cmd.bulkWrite")
 		let next = try self.Send("admin", more, "")
 		let tail = next.Child("cursor") ?? bson.D()
-		if tail.Number("id") ?? -1 != 0 { return .Err(Protocol()) }
+		if tail.Number("id") ?? -1 != 0 {
+			return .Err(Protocol())
+		}
 		let details = tail.Items("nextBatch") ?? {
 			return .Err(Protocol())
 		}

@@ -45,7 +45,9 @@ fun Label(doc: bson.Document, expected: String) -> Bool {
 	if let .Some(labels) = doc.Items("errorLabels") {
 		for value in labels {
 			if let .Text(s) = value {
-				if s == expected { return true }
+				if s == expected {
+					return true
+				}
 			}
 		}
 	}
@@ -72,7 +74,7 @@ fun ServerError(doc: bson.Document, detail: bson.Document, concern: Bool) -> Err
 	Error{
 		kind: kind
 		code: code
-		message: "mongo: " + reason + " failed (code " + I64ToString(code) + ")"
+		message: "mongo: " + reason + " failed (code " + code.ToString() + ")"
 		transient: Label(doc, "TransientTransactionError")
 		retryable: Label(doc, "RetryableWriteError")
 		commitUnknown: Label(doc, "UnknownTransactionCommitResult")
@@ -88,7 +90,9 @@ fun Checked(doc: bson.Document) -> bson.Document ! Error {
 			return .Err(Protocol())
 		}
 	}
-	if !ok { return .Err(ServerError(doc, doc, false)) }
+	if !ok {
+		return .Err(ServerError(doc, doc, false))
+	}
 	if let .Some(value) = doc.Get("writeErrors") {
 		if let .Array(errors) = value {
 			if errors.Len() > 0 {

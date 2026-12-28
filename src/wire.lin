@@ -40,13 +40,19 @@ fun Packet(body: bson.Document, id: I64, maxBytes: I64, sequences: String) -> St
 }
 
 fun CheckHeader(head: String, expected: I64) -> I64 ! String {
-	if head.Len() != 21 { return .Err("mongo: truncated header") }
+	if head.Len() != 21 {
+		return .Err("mongo: truncated header")
+	}
 	let size = try bson.Read32(head, 0)
-	if size < 26 || size > MAX_REPLY { return .Err("mongo: invalid length") }
+	if size < 26 || size > MAX_REPLY {
+		return .Err("mongo: invalid length")
+	}
 	if try bson.Read32(head, 8) != expected {
 		return .Err("mongo: wrong response id")
 	}
-	if try bson.Read32(head, 12) != OP_MSG { return .Err("mongo: wrong opcode") }
+	if try bson.Read32(head, 12) != OP_MSG {
+		return .Err("mongo: wrong opcode")
+	}
 	if try bson.Read32(head, 16) != 0 || head.ByteAt(20) != 0 {
 		return .Err("mongo: unsupported flags or section")
 	}
@@ -55,7 +61,9 @@ fun CheckHeader(head: String, expected: I64) -> I64 ! String {
 
 fun Remaining(begin: I64, ms: I64) -> I64 ! String {
 	let remaining = ms - time.ElapsedNanos(begin) / 1000000
-	if remaining < 1 { return .Err("mongo: I/O timeout") }
+	if remaining < 1 {
+		return .Err("mongo: I/O timeout")
+	}
 	.Ok(remaining)
 }
 
@@ -70,7 +78,9 @@ def Connection {
 				.Ok(got) => got
 				.Err(e) => return .Err(e.ToString())
 			}
-			if n == 0 { return .Err("mongo: EOF") }
+			if n == 0 {
+				return .Err("mongo: EOF")
+			}
 			data.Append(String.FromBytes(buf[0..buf.Len()]))
 		}
 		.Ok(data.Build())
@@ -86,7 +96,9 @@ def Connection {
 				.Ok(sent) => sent
 				.Err(e) => return .Err(e.ToString())
 			}
-			if n < 1 { return .Err("mongo: short write") }
+			if n < 1 {
+				return .Err("mongo: short write")
+			}
 			pos += n
 		}
 		let head = try self.Read(21, start)
@@ -100,12 +112,23 @@ def Connection {
 		self.CallWithSequences(database, command, "")
 	}
 
-	fun CallWithSequences(var self, database: String, command: bson.Document, sequences: String) -> bson.Document ! Error {
-		if !self.healthy { return .Err(Failure(.Closed, "mongo: retired connection")) }
+	fun CallWithSequences(
+		var self,
+		database: String,
+		command: bson.Document,
+		sequences: String,
+	) -> bson.Document ! Error {
+		if !self.healthy {
+			return .Err(Failure(.Closed, "mongo: retired connection"))
+		}
 		if command.fields.Len() == 0 {
 			return .Err(Failure(.Invalid, "mongo: empty command"))
 		}
-		self.request = if self.request >= 2147483647 { 1 } else { self.request + 1 }
+		self.request = if self.request >= 2147483647 {
+			1
+		} else {
+			self.request + 1
+		}
 		let body = command.Copy().Str("$db", database)
 		let packet = try Packet(body, self.request, self.server.maxBson, sequences)
 		if packet.Len() > self.server.maxMessage {
@@ -120,7 +143,9 @@ def Connection {
 		}
 		let reply = Checked(response)
 		if let .Err(e) = reply {
-			if e.kind == .Protocol { return .Err(Failure(.Uncertain, e.message)) }
+			if e.kind == .Protocol {
+				return .Err(Failure(.Uncertain, e.message))
+			}
 		}
 		self.healthy = true
 		reply

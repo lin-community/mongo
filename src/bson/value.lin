@@ -78,7 +78,9 @@ def Document {
 
 	pub fun Get(self, key: String) -> ?Value {
 		for item in self.fields {
-			if item.name == key { return .Some(item.value) }
+			if item.name == key {
+				return .Some(item.value)
+			}
 		}
 		.None
 	}

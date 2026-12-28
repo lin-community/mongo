@@ -10,24 +10,32 @@ struct Decoder {
 
 def Decoder {
 	fun Take(var self, size: I64, end: I64) -> String ! String {
-		if size < 0 || self.at > end - size { return .Err("bson: truncated value") }
+		if size < 0 || self.at > end - size {
+			return .Err("bson: truncated value")
+		}
 		let start = self.at
 		self.at += size
 		.Ok(self.data.Slice(start, self.at))
 	}
 
 	fun Byte(var self, end: I64) -> U8 ! String {
-		if self.at >= end { return .Err("bson: truncated byte") }
+		if self.at >= end {
+			return .Err("bson: truncated byte")
+		}
 		let b = self.data.ByteAt(self.at)
 		self.at += 1
 		.Ok(b)
 	}
 
 	fun Integer(var self, n: I64, end: I64) -> I64 ! String {
-		if self.at > end - n { return .Err("bson: truncated integer") }
+		if self.at > end - n {
+			return .Err("bson: truncated integer")
+		}
 		let bits = Unpack(self.data, self.at, n)
 		self.at += n
-		if n == 4 { return .Ok(bits as I32 as I64) }
+		if n == 4 {
+			return .Ok(bits as I32 as I64)
+		}
 		.Ok(bits)
 	}
 
@@ -36,16 +44,22 @@ def Decoder {
 		for self.at < end && self.data.ByteAt(self.at) != 0 {
 			self.at += 1
 		}
-		if self.at >= end { return .Err("bson: unterminated cstring") }
+		if self.at >= end {
+			return .Err("bson: unterminated cstring")
+		}
 		let text = self.data.Slice(start, self.at)
 		self.at += 1
-		if !text.IsValidUtf8() { return .Err("bson: invalid UTF-8") }
+		if !text.IsValidUtf8() {
+			return .Err("bson: invalid UTF-8")
+		}
 		.Ok(text)
 	}
 
 	fun Text(var self, end: I64) -> String ! String {
 		let length = try self.Integer(4, end)
-		if length < 1 { return .Err("bson: invalid string size") }
+		if length < 1 {
+			return .Err("bson: invalid string size")
+		}
 		let text = try self.Take(length - 1, end)
 		if try self.Byte(end) != 0 || !text.IsValidUtf8() {
 			return .Err("bson: invalid string")
@@ -56,18 +70,24 @@ def Decoder {
 	fun Boundary(var self, end: I64, minimum: I64) -> I64 ! String {
 		let start = self.at
 		let n = try self.Integer(4, end)
-		if n < minimum || n > end - start { return .Err("bson: invalid document size") }
+		if n < minimum || n > end - start {
+			return .Err("bson: invalid document size")
+		}
 		.Ok(start + n)
 	}
 
 	fun Object(var self, depth: I64, end: I64, array: Bool) -> Document ! String {
-		if depth > self.limits.depth { return .Err("bson: depth limit") }
+		if depth > self.limits.depth {
+			return .Err("bson: depth limit")
+		}
 		let stop = try self.Boundary(end, 5) - 1
 		let result = D()
 		let seen = Set[String].New()
 		for self.at < stop {
 			self.count += 1
-			if self.count > self.limits.items { return .Err("bson: item limit") }
+			if self.count > self.limits.items {
+				return .Err("bson: item limit")
+			}
 			let tag = try self.Byte(stop)
 			let name = try self.CString(stop)
 			if array {
@@ -75,7 +95,9 @@ def Decoder {
 					return .Err("bson: invalid array index")
 				}
 			} else {
-				if seen.Has(name) { return .Err("bson: duplicate key") }
+				if seen.Has(name) {
+					return .Err("bson: duplicate key")
+				}
 				seen.Add(name)
 			}
 			let item = try self.Payload(tag, depth, stop)
@@ -115,7 +137,9 @@ def Decoder {
 			7 => .Ok(.ObjectId(try self.Take(12, end)))
 			8 => {
 				let b = try self.Byte(end)
-				if b > 1 { return .Err("bson: invalid boolean") }
+				if b > 1 {
+					return .Err("bson: invalid boolean")
+				}
 				.Ok(.Boolean(b == 1))
 			}
 			9 => .Ok(.DateTime(try self.Integer(8, end)))
@@ -135,7 +159,9 @@ def Decoder {
 				let stop = try self.Boundary(end, 14)
 				let code = try self.Text(stop)
 				let scope = try self.Object(depth + 1, stop, false)
-				if self.at != stop { return .Err("bson: invalid scoped code length") }
+				if self.at != stop {
+					return .Err("bson: invalid scoped code length")
+				}
 				.Ok(.Scoped(code, scope))
 			}
 			16 => .Ok(.Int32(try self.Integer(4, end) as I32))
@@ -159,7 +185,9 @@ pub fun DecodeWith(frame: String, limits: Limits) -> Document ! String {
 	}
 	let dec = box Decoder{ data: frame; limits: limits }
 	let result = try dec.Object(1, frame.Len(), false)
-	if dec.at != frame.Len() { return .Err("bson: trailing data") }
+	if dec.at != frame.Len() {
+		return .Err("bson: trailing data")
+	}
 	.Ok(result)
 }
 

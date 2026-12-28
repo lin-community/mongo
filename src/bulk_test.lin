@@ -3,19 +3,28 @@ import mongo.bson
 
 @Test
 fun TestMongo8Hello(t: ^testing.Test) {
-	let hello = bson.D().BoolVal("isWritablePrimary", true).Str("setName", "lineRs").Int("logicalSessionTimeoutMinutes", 30)
+	let hello = bson.D()
+		.BoolVal("isWritablePrimary", true)
+		.Str("setName", "lineRs")
+		.Int("logicalSessionTimeoutMinutes", 30)
 	for version in [13, 21, 24] {
 		if let .Ok(_) = ParseHello(hello.Copy().Long("maxWireVersion", version), "lineRs") {
 			t.Error("accepted an endpoint without cross-namespace bulkWrite")
 		}
 	}
-	let current = hello.Copy().Int("maxWireVersion", 25).Int("maxWriteBatchSize", 3).Int("maxMessageSizeBytes", 4096)
+	let current = hello.Copy()
+		.Int("maxWireVersion", 25)
+		.Int("maxWriteBatchSize", 3)
+		.Int("maxMessageSizeBytes", 4096)
 	let info = ParseHello(current, "lineRs") ?? ServerInfo{}
 	t.Assert(info.transactions && info.maxBatch == 3 && info.maxMessage == 4096)
 	if let .Ok(_) = ParseHello(current.Copy().Int("maxBsonObjectSize", 0), "lineRs") {
 		t.Error("invalid limit")
 	}
-	let larger = hello.Copy().Int("maxWireVersion", 26).Int("maxWriteBatchSize", 200000).Int("maxMessageSizeBytes", 96000000)
+	let larger = hello.Copy()
+		.Int("maxWireVersion", 26)
+		.Int("maxWriteBatchSize", 200000)
+		.Int("maxMessageSizeBytes", 96000000)
 	let capped = ParseHello(larger, "lineRs") ?? ServerInfo{}
 	t.Assert(capped.transactions && capped.maxBatch == 100000 && capped.maxMessage == 48000000)
 	if let .Ok(_) = Validate(bson.D().Int("bulkWrite", 1), true) {
@@ -26,7 +35,11 @@ fun TestMongo8Hello(t: ^testing.Test) {
 fun SampleWrites() -> List[Write] {
 	let key = bson.D().Long("_id", 7)
 	let update = bson.D().Doc("$inc", bson.D().Long("version", 1))
-	[Write.UpdateOne("players", key, update), .Insert("ledger", key), .Insert("players", bson.D().Long("_id", 8))]
+	[
+		Write.UpdateOne("players", key, update),
+		.Insert("ledger", key),
+		.Insert("players", bson.D().Long("_id", 8)),
+	]
 }
 
 @Test
@@ -97,7 +110,13 @@ fun TestMongoBatchLimits(t: ^testing.Test) {
 }
 
 fun Summary(inserts: I32, matched: I32, modified: I32) -> bson.Document {
-	bson.D().Int("nErrors", 0).Int("nInserted", inserts).Int("nMatched", matched).Int("nModified", modified).Int("nDeleted", 0).Int("nUpserted", 0)
+	bson.D()
+		.Int("nErrors", 0)
+		.Int("nInserted", inserts)
+		.Int("nMatched", matched)
+		.Int("nModified", modified)
+		.Int("nDeleted", 0)
+		.Int("nUpserted", 0)
 }
 
 @Test

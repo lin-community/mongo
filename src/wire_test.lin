@@ -10,7 +10,17 @@ fun Header(size: I32, reply: I32, opcode: I32, flags: I32, section: Bool) -> Str
 fun TestMongoFraming(t: ^testing.Test) {
 	let correct = Header(26, 15, 2013, 0, false)
 	t.Equal(CheckHeader(correct, 15) ?? 0, 5)
-	let bad = ["", correct.Slice(0, 20), Header(-1, 15, 2013, 0, false), Header(25, 15, 2013, 0, false), Header(2147483647, 15, 2013, 0, false), Header(26, 13, 2013, 0, false), Header(26, 15, 2012, 0, false), Header(26, 15, 2013, 2, false), Header(26, 15, 2013, 0, true)]
+	let bad = [
+		"",
+		correct.Slice(0, 20),
+		Header(-1, 15, 2013, 0, false),
+		Header(25, 15, 2013, 0, false),
+		Header(2147483647, 15, 2013, 0, false),
+		Header(26, 13, 2013, 0, false),
+		Header(26, 15, 2012, 0, false),
+		Header(26, 15, 2013, 2, false),
+		Header(26, 15, 2013, 0, true),
+	]
 	for wire in bad {
 		if let .Ok(_) = CheckHeader(wire, 15) {
 			t.Error("invalid OP_MSG accepted")
@@ -55,7 +65,13 @@ fun TestMongoWriteErrors(t: ^testing.Test) {
 
 @Test
 fun TestMongoCommandMetadata(t: ^testing.Test) {
-	let invalid = [bson.D(), bson.D().Int("saslStart", 1), bson.D().Int("commitTransaction", 1), bson.D().Int("find", 1).Long("txnNumber", 7), bson.D().Int("ping", 1).Str("$db", "admin")]
+	let invalid = [
+		bson.D(),
+		bson.D().Int("saslStart", 1),
+		bson.D().Int("commitTransaction", 1),
+		bson.D().Int("find", 1).Long("txnNumber", 7),
+		bson.D().Int("ping", 1).Str("$db", "admin"),
+	]
 	for cmd in invalid {
 		if let .Ok(_) = Validate(cmd, false) {
 			t.Error("caller metadata accepted")
@@ -69,7 +85,15 @@ fun TestMongoCommandMetadata(t: ^testing.Test) {
 
 @Test
 fun TestMongoPoolLifetime(t: ^testing.Test) {
-	let settings = [Options{ port: 0 }, Options{ database: "bad/name" }, Options{ poolSize: 0 }, Options{ attempts: 0 }, Options{ commitAttempts: 0 }, Options{ ioMs: 0 }, Options{ username: "no-password" }]
+	let settings = [
+		Options{ port: 0 },
+		Options{ database: "bad/name" },
+		Options{ poolSize: 0 },
+		Options{ attempts: 0 },
+		Options{ commitAttempts: 0 },
+		Options{ ioMs: 0 },
+		Options{ username: "no-password" },
+	]
 	for opts in settings {
 		if let .Ok(_) = Open(opts) {
 			t.Error("invalid settings accepted")

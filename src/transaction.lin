@@ -61,7 +61,8 @@ def Tx {
 		}
 		let cmd = Identify(command.Copy(), self.state.connection)
 		if !self.state.started {
-			_ = cmd.BoolVal("startTransaction", true).Doc("readConcern", bson.D().Str("level", "snapshot"))
+			_ = cmd.BoolVal("startTransaction", true)
+				.Doc("readConcern", bson.D().Str("level", "snapshot"))
 			self.state.started = true
 		}
 		self.state.commands += 1
@@ -91,14 +92,18 @@ def Tx {
 
 	/// Best-effort cursor cleanup inside a transaction session without poisoning `self.state.failed`.
 	fun KillCursorRaw(self, command: bson.Document) {
-		if !self.state.connection.healthy { return }
+		if !self.state.connection.healthy {
+			return
+		}
 		let cmd = Identify(command.Copy(), self.state.connection)
 		_ = self.state.connection.Call(self.state.database, cmd)
 	}
 }
 
 fun Abort(tx: ^Tx) {
-	if !tx.state.started || !tx.state.connection.healthy { return }
+	if !tx.state.started || !tx.state.connection.healthy {
+		return
+	}
 	let cmd = Identify(bson.D().Int("abortTransaction", 1), tx.state.connection)
 	_ = tx.state.connection.Call("admin", cmd)
 }
@@ -137,9 +142,13 @@ fun Commit(client: Client, state: ^State) -> Unit ! Error {
 			}
 			.Err(e) => {
 				lastCode = e.code
-				if e.kind == .Uncertain || e.commitUnknown || e.retryable { continue }
+				if e.kind == .Uncertain || e.commitUnknown || e.retryable {
+					continue
+				}
 				// Once a reply has been lost, never infer a failed commit from a later rejection.
-				if attempt > 0 { break }
+				if attempt > 0 {
+					break
+				}
 				return .Err(e)
 			}
 		}

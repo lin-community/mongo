@@ -10,7 +10,9 @@ fun SortedFlags(flags: String) -> String ! String {
 			b.Append(flag)
 		}
 	}
-	if b.Len() != flags.Len() { return .Err("bson: invalid regex flags") }
+	if b.Len() != flags.Len() {
+		return .Err("bson: invalid regex flags")
+	}
 	.Ok(b.Build())
 }
 
@@ -69,7 +71,7 @@ def Encoder {
 		self.size += n
 		if !self.measuring {
 			for i in 0..n {
-				self.output.AppendByte((value >> i * 8) as U8)
+				self.output.AppendByte((value >> (i * 8)) as U8)
 			}
 		}
 	}
@@ -84,7 +86,9 @@ def Encoder {
 	}
 
 	fun Text(var self, s: String) -> Unit ! String {
-		if self.measuring && !s.IsValidUtf8() { return .Err("bson: invalid UTF-8") }
+		if self.measuring && !s.IsValidUtf8() {
+			return .Err("bson: invalid UTF-8")
+		}
 		self.Number(s.Len() + 1, 4)
 		self.Raw(s)
 		self.Byte(0)
@@ -108,12 +112,16 @@ def Encoder {
 	}
 
 	fun Object(var self, doc: Document, depth: I64) -> Unit ! String {
-		if depth > self.limits.depth { return .Err("bson: depth limit") }
+		if depth > self.limits.depth {
+			return .Err("bson: depth limit")
+		}
 		let index = self.Begin()
 		let seen = Set[String].New()
 		for item in doc.fields {
 			if self.measuring {
-				if seen.Has(item.name) { return .Err("bson: duplicate key") }
+				if seen.Has(item.name) {
+					return .Err("bson: duplicate key")
+				}
 				seen.Add(item.name)
 			}
 			try self.Element(item.name, item.value, depth)
@@ -124,7 +132,9 @@ def Encoder {
 	}
 
 	fun ArrayBody(var self, values: List[Value], depth: I64) -> Unit ! String {
-		if depth > self.limits.depth { return .Err("bson: depth limit") }
+		if depth > self.limits.depth {
+			return .Err("bson: depth limit")
+		}
 		let index = self.Begin()
 		for i in 0..values.Len() {
 			try self.Element(I64ToString(i), values[i], depth)
@@ -136,7 +146,9 @@ def Encoder {
 
 	fun Element(var self, key: String, v: Value, depth: I64) -> Unit ! String {
 		self.count += 1
-		if self.count > self.limits.items { return .Err("bson: item limit") }
+		if self.count > self.limits.items {
+			return .Err("bson: item limit")
+		}
 		self.Byte(Tag(v))
 		try self.CString(key)
 		match v {
@@ -154,7 +166,9 @@ def Encoder {
 				self.Raw(data)
 			}
 			.ObjectId(raw) => {
-				if raw.Len() != 12 { return .Err("bson: invalid object id") }
+				if raw.Len() != 12 {
+					return .Err("bson: invalid object id")
+				}
 				self.Raw(raw)
 			}
 			.Boolean(b) => self.Byte(if b { 1 } else { 0 })
@@ -164,7 +178,9 @@ def Encoder {
 				try self.CString(try SortedFlags(flags))
 			}
 			.DbPointer(name, raw) => {
-				if raw.Len() != 12 { return .Err("bson: invalid pointer") }
+				if raw.Len() != 12 {
+					return .Err("bson: invalid pointer")
+				}
 				try self.Text(name)
 				self.Raw(raw)
 			}
@@ -183,21 +199,29 @@ def Encoder {
 			}
 			.Int64(n) => self.Number(n, 8)
 			.Decimal128(raw) => {
-				if raw.Len() != 16 { return .Err("bson: invalid decimal128") }
+				if raw.Len() != 16 {
+					return .Err("bson: invalid decimal128")
+				}
 				self.Raw(raw)
 			}
 			.MinKey | .MaxKey | .Null | .Undefined => {}
 		}
-		if self.size > self.limits.bytes { return .Err("bson: byte limit") }
+		if self.size > self.limits.bytes {
+			return .Err("bson: byte limit")
+		}
 		.Ok(.())
 	}
 }
 
 pub fun EncodeWith(doc: Document, limits: Limits) -> String ! String {
-	if !limits.Valid() { return .Err("bson: invalid limits") }
+	if !limits.Valid() {
+		return .Err("bson: invalid limits")
+	}
 	let enc = box Encoder{ limits: limits; output: StringBuilder.New() }
 	try enc.Object(doc, 1)
-	if enc.size > limits.bytes { return .Err("bson: byte limit") }
+	if enc.size > limits.bytes {
+		return .Err("bson: byte limit")
+	}
 	enc.measuring = false
 	enc.cursor = 0
 	enc.count = 0

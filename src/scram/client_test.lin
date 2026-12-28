@@ -32,7 +32,10 @@ fun TestScramRejectsInvalidChallenges(t: ^testing.Test) {
 	if let .Ok(c) = New("a,b=c", "password") {
 		let start = c.Begin("n")
 		t.Equal(start.Message(), "n,,n=a=2Cb=3Dc,r=n")
-		let invalid = ["r=n,s=YWJj,i=4096", "r=no,s=YWJj,i=10", "r=wrong,s=YWJj,i=4096", "r=no,s=YWJj,i=10000000", "r=no,s=YWJj!,i=4096", "m=bad,r=no,s=YWJj,i=4096"]
+		let invalid = [
+			"r=n,s=YWJj,i=4096", "r=no,s=YWJj,i=10", "r=wrong,s=YWJj,i=4096",
+			"r=no,s=YWJj,i=10000000", "r=no,s=YWJj!,i=4096", "m=bad,r=no,s=YWJj,i=4096",
+		]
 		for input in invalid {
 			if let .Ok(_) = start.Respond(input) {
 				t.Error("accepted challenge")

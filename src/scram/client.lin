@@ -34,14 +34,18 @@ pub fun New(username: String, password: String) -> Credentials ! String {
 	}
 	for i in 0..username.Len() {
 		let c = username.ByteAt(i)
-		if c < 32 || c > 126 { return .Err("scram: username requires SASLprep") }
+		if c < 32 || c > 126 {
+			return .Err("scram: username requires SASLprep")
+		}
 	}
 	if password.Len() < 1 || password.Len() > 4096 {
 		return .Err("scram: invalid password length")
 	}
 	for i in 0..password.Len() {
 		let c = password.ByteAt(i)
-		if c < 32 || c > 126 { return .Err("scram: password requires SASLprep") }
+		if c < 32 || c > 126 {
+			return .Err("scram: password requires SASLprep")
+		}
 	}
 	.Ok(Credentials{
 		username: username
@@ -85,9 +89,12 @@ def First {
 	}
 
 	pub fun Respond(self, challenge: String) -> Proof ! String {
-		if challenge.Len() > 4096 { return .Err("scram: challenge size") }
+		if challenge.Len() > 4096 {
+			return .Err("scram: challenge size")
+		}
 		let items = challenge.Split(",")
-		if items.Len() != 3 || !items[0].StartsWith("r=") || !items[1].StartsWith("s=") || !items[2].StartsWith("i=") {
+		if items.Len() != 3 || !items[0].StartsWith("r=") || !items[1].StartsWith("s=") ||
+				!items[2].StartsWith("i=") {
 			return .Err("scram: invalid challenge")
 		}
 		let nonce = items[0].Slice(2, items[0].Len())
@@ -127,7 +134,9 @@ def First {
 
 def Proof {
 	pub fun Verify(self, final: String) -> Bool {
-		if final.Len() != 46 || !final.StartsWith("v=") { return false }
+		if final.Len() != 46 || !final.StartsWith("v=") {
+			return false
+		}
 		let encoded = final.Slice(2, final.Len())
 		let given = encoding.Base64Decode(encoded).Ok() ?? []
 		if given.Len() != 32 || encoding.Base64Encode(given[0..given.Len()]) != encoded {
