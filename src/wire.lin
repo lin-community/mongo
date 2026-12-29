@@ -1,6 +1,5 @@
 //! Strict, uncompressed OP_MSG, one body, optional document sequences, one reader per socket.
 import core.mem
-import std.net
 import std.time
 import mongo.bson
 
@@ -15,7 +14,7 @@ struct ServerInfo {
 }
 
 struct Connection {
-	socket: net.TcpStream
+	transport: MongoTransport
 	ioMs: I64
 	healthy: Bool = true
 	since: I64 = 0
@@ -104,6 +103,10 @@ fun Remaining(begin: I64, ms: I64) -> I64 ! String {
 }
 
 def Connection {
+	fun Close(var self) {
+		self.transport.Close()
+	}
+
 	fun Read(var self, count: I64, start: I64) -> String ! String {
 		if count < 0 {
 			return .Err("mongo: invalid read size")
@@ -111,11 +114,8 @@ def Connection {
 		let out = List[U8].WithCapacity(count)
 		for out.Len() < count {
 			let left = count - out.Len()
-			self.socket.SetReadTimeout(time.Duration.FromMillis(try Remaining(start, self.ioMs)))
-			let n = match self.socket.Read(out, if left > 16384 { 16384 } else { left }) {
-				.Ok(got) => got
-				.Err(e) => return .Err(e.ToString())
-			}
+			let rem = try Remaining(start, self.ioMs)
+			let n = try self.transport.ReadChunk(out, if left > 16384 { 16384 } else { left }, rem)
 			if n == 0 {
 				return .Err("mongo: EOF")
 			}
@@ -125,19 +125,7 @@ def Connection {
 
 	fun Exchange(var self, packet: String) -> bson.Document ! String {
 		let start = time.NowNanos()
-		let bytes = packet.Bytes()
-		var pos = 0
-		for pos < bytes.Len() {
-			self.socket.SetWriteTimeout(time.Duration.FromMillis(try Remaining(start, self.ioMs)))
-			let n = match self.socket.Write(bytes[pos..bytes.Len()]) {
-				.Ok(sent) => sent
-				.Err(e) => return .Err(e.ToString())
-			}
-			if n < 1 {
-				return .Err("mongo: short write")
-			}
-			pos += n
-		}
+		try self.transport.WriteAll(packet.Bytes(), start, self.ioMs)
 		let head = try self.Read(21, start)
 		let count = try CheckHeader(head, self.request)
 		let body = try self.Read(count, start)

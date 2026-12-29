@@ -9,11 +9,16 @@ import std.strings
 pub struct Options {
 	pub host: String = "127.0.0.1"
 	pub port: I64 = 27017
+	pub seeds: List[String] = []
 	pub database: String = "test"
 	pub username: String = ""
 	pub password: String = ""
 	pub authDb: String = "admin"
 	pub replicaSet: String = ""
+	pub tls: TlsOptions = TlsOptions{}
+	pub readPreference: ReadPreference = .Primary
+	pub retryReads: Bool = true
+	pub retryWrites: Bool = true
 	pub poolSize: I64 = 4
 	pub waitMs: I64 = 2000
 	pub idleMs: I64 = 30000
@@ -71,6 +76,10 @@ pub fun Open(options: Options) -> Client ! Error {
 	if options.attempts < 1 || options.attempts > 32 || options.commitAttempts < 1 || options.commitAttempts > 16 {
 		return .Err(Failure(.Invalid, "mongo: invalid attempt limits"))
 	}
+	try options.tls.Validate()
+	for seed in options.seeds {
+		_ = try ParseEndpoint(seed, options.port)
+	}
 	var identity: ?scram.Credentials = .None
 	if options.username != "" || options.password != "" {
 		match scram.New(options.username, options.password) {
@@ -110,6 +119,10 @@ fun UuidV4() -> String ! String {
 }
 
 def Client {
+	pub fun IsTlsEnabled(self) -> Bool {
+		self.options.tls.enabled
+	}
+
 	pub fun Stats(self) -> PoolStats {
 		PoolStats{
 			inUse: self.used.Len()
@@ -118,14 +131,29 @@ def Client {
 		}
 	}
 
-	fun Dial(self) -> Connection ! Error {
+	fun SeedEndpoints(self) -> List[Endpoint] {
+		if self.options.seeds.Len() > 0 {
+			let out: List[Endpoint] = []
+			for s in self.options.seeds {
+				if let .Ok(ep) = ParseEndpoint(s, self.options.port) {
+					out.Push(ep)
+				}
+			}
+			if out.Len() > 0 {
+				return out
+			}
+		}
+		[Endpoint{ host: self.options.host; port: self.options.port }]
+	}
+
+	fun DialRaw(self, ep: Endpoint) -> Connection ! Error {
 		let uuid = match UuidV4() {
 			.Ok(bytes) => bytes
 			.Err(e) => {
 				return .Err(Failure(.Connect, e))
 			}
 		}
-		let addrs = match net.Resolve(self.options.host) {
+		let addrs = match net.Resolve(ep.host) {
 			.Ok(list) => list
 			.Err(_) => {
 				return .Err(Failure(.Connect, "mongo: resolve host failed"))
@@ -134,18 +162,91 @@ def Client {
 		if addrs.Len() == 0 {
 			return .Err(Failure(.Connect, "mongo: resolve host failed"))
 		}
-		var socket = match net.TcpStream.Connect(net.SocketAddr.New(addrs[0], self.options.port as U16)) {
+		let socket = match net.TcpStream.Connect(net.SocketAddr.New(addrs[0], ep.port as U16)) {
 			.Ok(stream) => stream
 			.Err(_) => {
 				return .Err(Failure(.Connect, "mongo: connect failed"))
 			}
 		}
-		var conn = Connection{ socket: socket; ioMs: self.options.ioMs; session: uuid }
-		if let .Err(e) = conn.Handshake(self.options, self.credentials) {
-			socket.Close()
-			return .Err(e)
+		let transport = if self.options.tls.enabled {
+			let tlsStream = try PerformTlsHandshake(socket, ep.host, self.options.tls, self.options.ioMs)
+			MongoTransport.Tls(tlsStream)
+		} else {
+			MongoTransport.Plain(socket)
 		}
-		.Ok(conn)
+		.Ok(Connection{ transport: transport; ioMs: self.options.ioMs; session: uuid })
+	}
+
+	/// Probes configured seeds with `hello` to discover replica set topology and primary election state.
+	pub fun DiscoverTopology(self) -> Topology ! Error {
+		let seedList = if self.options.seeds.Len() > 0 {
+			self.options.seeds
+		} else {
+			[Endpoint{ host: self.options.host; port: self.options.port }.Addr()]
+		}
+		var topo = try Topology.FromSeeds(seedList, self.options.replicaSet)
+		let hosts = topo.Hosts()
+		var anyOk = false
+		var lastErr = Failure(.Connect, "mongo: topology discovery failed")
+		var i: I64 = 0
+		for i < hosts.Len() {
+			let ep = hosts[i]
+			let start = time.NowNanos()
+			match self.DialRaw(ep) {
+				.Ok(c0) => {
+					var conn = c0
+					let reply = conn.Call("admin", bson.D().Int("hello", 1))
+					conn.Close()
+					let rttMs = time.ElapsedNanos(start) / 1000000
+					match reply {
+						.Ok(doc) => {
+							if let .Ok(_) = topo.ApplyHello(ep.Addr(), doc, rttMs) {
+								anyOk = true
+							}
+						}
+						.Err(e) => {
+							topo.MarkServerFailure(ep.Addr(), e)
+							lastErr = e
+						}
+					}
+				}
+				.Err(e) => {
+					topo.MarkServerFailure(ep.Addr(), e)
+					lastErr = e
+				}
+			}
+			i += 1
+		}
+		if !anyOk {
+			return .Err(lastErr)
+		}
+		.Ok(topo)
+	}
+
+	fun Dial(self) -> Connection ! Error {
+		let endpoints = self.SeedEndpoints()
+		var lastErr = Failure(.Connect, "mongo: connect failed")
+		var i: I64 = 0
+		for i < endpoints.Len() {
+			let ep = endpoints[i]
+			match self.DialRaw(ep) {
+				.Ok(c0) => {
+					var conn = c0
+					match conn.Handshake(self.options, self.credentials) {
+						.Ok(_) => return .Ok(conn)
+						.Err(e) => {
+							conn.Close()
+							lastErr = e
+						}
+					}
+				}
+				.Err(e) => {
+					lastErr = e
+				}
+			}
+			i += 1
+		}
+		.Err(lastErr)
 	}
 
 	fun Reserve(self) -> Unit ! Error {
@@ -187,7 +288,7 @@ def Client {
 					if self.options.idleMs == 0 || time.ElapsedNanos(entry.since) / 1000000 < self.options.idleMs {
 						return .Ok(box entry)
 					}
-					var stale = entry.socket
+					var stale = entry
 					stale.Close()
 				}
 				.Empty => {
@@ -218,7 +319,7 @@ def Client {
 				return
 			}
 		}
-		conn.socket.Close()
+		conn.Close()
 	}
 
 	pub fun Close(self) {
@@ -229,8 +330,8 @@ def Client {
 		for {
 			match idle.TryRecv() {
 				.Ok(c) => {
-					var socket = c.socket
-					socket.Close()
+					var conn = c
+					conn.Close()
 				}
 				_ => {
 					break

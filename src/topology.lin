@@ -1,0 +1,622 @@
+//! Replica set topology discovery (`hello`/`isMaster`), server selection, and primary failover routing.
+
+import mongo.bson
+
+const MAX_TOPOLOGY_SERVERS: I64 = 64
+
+/// Read preference controlling server selection across replica set members.
+pub enum ReadPreference {
+	Primary
+	PrimaryPreferred
+	Secondary
+	SecondaryPreferred
+	Nearest
+}
+
+/// Discovered MongoDB server role from a `hello` / `isMaster` handshake response.
+pub enum ServerType {
+	Unknown
+	Standalone
+	RsPrimary
+	RsSecondary
+	RsArbiter
+	RsOther
+}
+
+/// Parsed `host:port` MongoDB server endpoint.
+pub struct Endpoint {
+	pub host: String
+	pub port: I64
+}
+
+def Endpoint {
+	/// Formats this endpoint as `"host:port"` (or `"[host]:port"` for IPv6 literals).
+	pub fun Addr(self) -> String {
+		if self.host.Contains(":") && !self.host.StartsWith("[") {
+			return "[" + self.host + "]:" + self.port.ToString()
+		}
+		self.host + ":" + self.port.ToString()
+	}
+}
+
+def Endpoint: Eq {
+	pub fun Eq(self, other: Endpoint) -> Bool {
+		self.host.ToAsciiLower() == other.host.ToAsciiLower() && self.port == other.port
+	}
+}
+
+fun ParsePort(raw: String) -> I64 ! Error {
+	if raw.Len() == 0 || raw.Len() > 5 {
+		return .Err(Failure(.Invalid, "mongo: invalid endpoint port: " + raw))
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < raw.Len() {
+		let b = raw.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .Err(Failure(.Invalid, "mongo: non-numeric endpoint port: " + raw))
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	if acc < 1 || acc > 65535 {
+		return .Err(Failure(.Invalid, "mongo: endpoint port out of range: " + raw))
+	}
+	.Ok(acc)
+}
+
+/// Parses `"host"`, `"host:port"`, or `"[ipv6]:port"` into a validated `Endpoint`.
+pub fun ParseEndpoint(raw: String, defaultPort: I64) -> Endpoint ! Error {
+	if raw.Len() == 0 || raw.Len() > 260 {
+		return .Err(Failure(.Invalid, "mongo: invalid endpoint address"))
+	}
+	var i: I64 = 0
+	for i < raw.Len() {
+		let b = raw.ByteAt(i)
+		if b <= 32 as U8 || b == 127 as U8 {
+			return .Err(Failure(.Invalid, "mongo: control or whitespace byte in endpoint"))
+		}
+		i += 1
+	}
+	if raw.ByteAt(0) == b'[' {
+		var closeIdx: I64 = -1
+		var p: I64 = 1
+		for p < raw.Len() {
+			if raw.ByteAt(p) == b']' {
+				closeIdx = p
+				break
+			}
+			p += 1
+		}
+		if closeIdx <= 1 {
+			return .Err(Failure(.Invalid, "mongo: malformed IPv6 endpoint: " + raw))
+		}
+		let host = raw.Slice(1, closeIdx)
+		if closeIdx + 1 == raw.Len() {
+			if defaultPort < 1 || defaultPort > 65535 {
+				return .Err(Failure(.Invalid, "mongo: invalid default port"))
+			}
+			return .Ok(Endpoint{ host: host; port: defaultPort })
+		}
+		if raw.ByteAt(closeIdx + 1) != b':' {
+			return .Err(Failure(.Invalid, "mongo: expected ':' after IPv6 bracket"))
+		}
+		let port = try ParsePort(raw.Slice(closeIdx + 2, raw.Len()))
+		return .Ok(Endpoint{ host: host; port: port })
+	}
+
+	var colonIdx: I64 = -1
+	var j: I64 = 0
+	for j < raw.Len() {
+		if raw.ByteAt(j) == b':' {
+			if colonIdx >= 0 {
+				return .Err(Failure(.Invalid, "mongo: unbracketed IPv6 address must use [host]:port"))
+			}
+			colonIdx = j
+		}
+		j += 1
+	}
+	if colonIdx < 0 {
+		if defaultPort < 1 || defaultPort > 65535 {
+			return .Err(Failure(.Invalid, "mongo: invalid default port"))
+		}
+		return .Ok(Endpoint{ host: raw; port: defaultPort })
+	}
+	if colonIdx == 0 {
+		return .Err(Failure(.Invalid, "mongo: missing host in endpoint: " + raw))
+	}
+	let host = raw.Slice(0, colonIdx)
+	let port = try ParsePort(raw.Slice(colonIdx + 1, raw.Len()))
+	.Ok(Endpoint{ host: host; port: port })
+}
+
+/// Parsed replica set metadata from a MongoDB `hello` or legacy `isMaster` command response.
+pub struct HelloTopology {
+	pub isWritablePrimary: Bool = false
+	pub secondary: Bool = false
+	pub arbiterOnly: Bool = false
+	pub maxWireVersion: I64 = 0
+	pub setName: String = ""
+	pub primary: String = ""
+	pub me: String = ""
+	pub hosts: List[String] = []
+	pub passives: List[String] = []
+	pub arbiters: List[String] = []
+	pub serverType: ServerType = .Unknown
+	pub logicalSessionTimeoutMinutes: I64 = 0
+	pub maxBsonObjectSize: I64 = 16777216
+	pub maxWriteBatchSize: I64 = 100000
+	pub maxMessageSizeBytes: I64 = 48000000
+}
+
+fun ExtractStringArray(doc: bson.Document, key: String) -> List[String] {
+	let out: List[String] = []
+	if let .Some(items) = doc.Items(key) {
+		var i: I64 = 0
+		for i < items.Len() && out.Len() < MAX_TOPOLOGY_SERVERS {
+			if let .Text(s) = items[i] {
+				if s != "" {
+					out.Push(s)
+				}
+			}
+			i += 1
+		}
+	}
+	out
+}
+
+/// Parses a `hello` or `isMaster` BSON reply into `HelloTopology`, validating replica set name when provided.
+pub fun ParseHelloTopology(response: bson.Document, expectedSet: String) -> HelloTopology ! Error {
+	let isPrimary = response.Flag("isWritablePrimary") ?? false || response.Flag("ismaster") ?? false
+	let isSecondary = response.Flag("secondary") ?? false
+	let isArbiter = response.Flag("arbiterOnly") ?? false
+	let setName = response.Text("setName") ?? ""
+	let primary = response.Text("primary") ?? ""
+	let me = response.Text("me") ?? ""
+	let maxWire = response.Number("maxWireVersion") ?? 0
+	if expectedSet != "" && setName != "" && setName != expectedSet {
+		return .Err(Failure(.Unsupported, "mongo: replica set mismatch: expected " + expectedSet + ", got " + setName))
+	}
+	let hosts = ExtractStringArray(response, "hosts")
+	let passives = ExtractStringArray(response, "passives")
+	let arbiters = ExtractStringArray(response, "arbiters")
+
+	let serverType: ServerType = if setName != "" {
+		if isPrimary {
+			.RsPrimary
+		} else if isSecondary {
+			.RsSecondary
+		} else if isArbiter {
+			.RsArbiter
+		} else {
+			.RsOther
+		}
+	} else if isPrimary {
+		.Standalone
+	} else {
+		.Unknown
+	}
+
+	let maxBson = response.Number("maxBsonObjectSize") ?? 16777216
+	let maxBatch = response.Number("maxWriteBatchSize") ?? 100000
+	let maxMsg = response.Number("maxMessageSizeBytes") ?? 48000000
+	if maxBson < 1024 || maxBatch < 1 || maxMsg < 2048 {
+		return .Err(Protocol())
+	}
+
+	.Ok(HelloTopology{
+		isWritablePrimary: isPrimary
+		secondary: isSecondary
+		arbiterOnly: isArbiter
+		maxWireVersion: maxWire
+		setName: setName
+		primary: primary
+		me: me
+		hosts: hosts
+		passives: passives
+		arbiters: arbiters
+		serverType: serverType
+		logicalSessionTimeoutMinutes: response.Number("logicalSessionTimeoutMinutes") ?? 0
+		maxBsonObjectSize: maxBson
+		maxWriteBatchSize: maxBatch
+		maxMessageSizeBytes: maxMsg
+	})
+}
+
+/// Tracked health and role of one MongoDB server in a `Topology`.
+pub struct ServerDescription {
+	pub endpoint: Endpoint
+	pub serverType: ServerType = .Unknown
+	pub rttMs: I64 = 0
+	pub maxWireVersion: I64 = 0
+	pub consecutiveFailures: I64 = 0
+	pub lastError: String = ""
+}
+
+/// Replica set topology state machine supporting dynamic discovery, primary failover, and server selection.
+pub struct Topology {
+	replicaSet: String
+	servers: List[ServerDescription]
+	primaryIdx: I64
+	version: I64
+}
+
+def Topology {
+	/// Initializes a `Topology` from one or more `"host[:port]"` seed addresses.
+	pub fun FromSeeds(seeds: List[String], replicaSet: String) -> Topology ! Error {
+		if seeds.Len() == 0 {
+			return .Err(Failure(.Invalid, "mongo: at least one seed endpoint is required"))
+		}
+		if seeds.Len() > MAX_TOPOLOGY_SERVERS {
+			return .Err(Failure(.Invalid, "mongo: too many seed endpoints"))
+		}
+		let servers: List[ServerDescription] = []
+		var i: I64 = 0
+		for i < seeds.Len() {
+			let ep = try ParseEndpoint(seeds[i], 27017)
+			var dup = false
+			var j: I64 = 0
+			for j < servers.Len() {
+				if servers[j].endpoint == ep {
+					dup = true
+					break
+				}
+				j += 1
+			}
+			if !dup {
+				servers.Push(ServerDescription{ endpoint: ep })
+			}
+			i += 1
+		}
+		.Ok(Topology{
+			replicaSet: replicaSet
+			servers: servers
+			primaryIdx: -1
+			version: 0
+		})
+	}
+
+	fun FindIndex(self, ep: Endpoint) -> I64 {
+		var i: I64 = 0
+		for i < self.servers.Len() {
+			if self.servers[i].endpoint == ep {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	fun EnsureServer(var self, ep: Endpoint) -> I64 {
+		let idx = self.FindIndex(ep)
+		if idx >= 0 {
+			return idx
+		}
+		if self.servers.Len() >= MAX_TOPOLOGY_SERVERS {
+			return -1
+		}
+		self.servers.Push(ServerDescription{ endpoint: ep })
+		self.servers.Len() - 1
+	}
+
+	/// Applies a `hello` / `isMaster` reply received from `fromAddr`, merging discovered hosts and updating primary.
+	pub fun ApplyHello(var self, fromAddr: String, response: bson.Document, rttMs: I64) -> HelloTopology ! Error {
+		let info = try ParseHelloTopology(response, self.replicaSet)
+		if self.replicaSet == "" && info.setName != "" {
+			self.replicaSet = info.setName
+		}
+		let fromEp = try ParseEndpoint(fromAddr, 27017)
+		let idx = self.EnsureServer(fromEp)
+		if idx >= 0 {
+			var desc = self.servers[idx]
+			desc.serverType = info.serverType
+			desc.rttMs = if rttMs < 0 { 0 } else { rttMs }
+			desc.maxWireVersion = info.maxWireVersion
+			desc.consecutiveFailures = 0
+			desc.lastError = ""
+			self.servers[idx] = desc
+		}
+
+		// Merge discovered hosts and passives into the topology list.
+		for h in info.hosts {
+			if let .Ok(ep) = ParseEndpoint(h, 27017) {
+				_ = self.EnsureServer(ep)
+			}
+		}
+		for p in info.passives {
+			if let .Ok(ep) = ParseEndpoint(p, 27017) {
+				_ = self.EnsureServer(ep)
+			}
+		}
+
+		// Update primary pointer and demote any stale primary.
+		if info.serverType == .RsPrimary || info.serverType == .Standalone {
+			var k: I64 = 0
+			for k < self.servers.Len() {
+				if k != idx && self.servers[k].serverType == .RsPrimary {
+					var stale = self.servers[k]
+					stale.serverType = .Unknown
+					self.servers[k] = stale
+				}
+				k += 1
+			}
+			self.primaryIdx = idx
+		} else {
+			if self.primaryIdx == idx {
+				self.primaryIdx = -1
+			}
+			if info.primary != "" {
+				if let .Ok(primEp) = ParseEndpoint(info.primary, 27017) {
+					let pIdx = self.EnsureServer(primEp)
+					if pIdx >= 0 && self.servers[pIdx].consecutiveFailures == 0 {
+						var k: I64 = 0
+						for k < self.servers.Len() {
+							if k != pIdx && self.servers[k].serverType == .RsPrimary {
+								var stale = self.servers[k]
+								stale.serverType = .Unknown
+								self.servers[k] = stale
+							}
+							k += 1
+						}
+						var pDesc = self.servers[pIdx]
+						pDesc.serverType = .RsPrimary
+						self.servers[pIdx] = pDesc
+						self.primaryIdx = pIdx
+					}
+				}
+			}
+		}
+
+		self.version += 1
+		.Ok(info)
+	}
+
+	/// Records a transport or failover error for `addr`, demoting it if it was the current primary.
+	pub fun MarkServerFailure(var self, addr: String, err: Error) {
+		let ep = match ParseEndpoint(addr, 27017) {
+			.Ok(e) => e
+			.Err(_) => return
+		}
+		let idx = self.FindIndex(ep)
+		if idx < 0 {
+			return
+		}
+		var desc = self.servers[idx]
+		desc.serverType = .Unknown
+		desc.consecutiveFailures += 1
+		desc.lastError = err.message
+		self.servers[idx] = desc
+		if self.primaryIdx == idx {
+			self.primaryIdx = -1
+		}
+		self.version += 1
+	}
+
+	/// Returns the currently known primary endpoint, or `.None`.
+	pub fun Primary(self) -> ?Endpoint {
+		if self.primaryIdx >= 0 && self.primaryIdx < self.servers.Len() {
+			let s = self.servers[self.primaryIdx]
+			if s.serverType == .RsPrimary || s.serverType == .Standalone {
+				return .Some(s.endpoint)
+			}
+		}
+		.None
+	}
+
+	/// Returns all known server endpoints in discovery order.
+	pub fun Hosts(self) -> List[Endpoint] {
+		let out = List[Endpoint].WithCapacity(self.servers.Len())
+		for s in self.servers {
+			out.Push(s.endpoint)
+		}
+		out
+	}
+
+	/// Returns the discovered replica set name (empty for standalone).
+	pub fun SetName(self) -> String {
+		self.replicaSet
+	}
+
+	/// Returns the monotonically increasing topology revision counter.
+	pub fun Version(self) -> I64 {
+		self.version
+	}
+
+	/// Selects a writable primary server (or standalone server).
+	pub fun SelectWriteServer(self) -> Endpoint ! Error {
+		match self.Primary() {
+			.Some(ep) => .Ok(ep)
+			.None => .Err(Failure(.Connect, "mongo: no writable primary available in topology"))
+		}
+	}
+
+	fun BestSecondary(self) -> ?Endpoint {
+		var bestIdx: I64 = -1
+		var bestRtt: I64 = 9223372036854775807
+		var i: I64 = 0
+		for i < self.servers.Len() {
+			let s = self.servers[i]
+			if s.serverType == .RsSecondary && s.consecutiveFailures == 0 {
+				if bestIdx < 0 || s.rttMs < bestRtt {
+					bestIdx = i
+					bestRtt = s.rttMs
+				}
+			}
+			i += 1
+		}
+		if bestIdx >= 0 {
+			return .Some(self.servers[bestIdx].endpoint)
+		}
+		.None
+	}
+
+	fun BestNearest(self) -> ?Endpoint {
+		var bestIdx: I64 = -1
+		var bestRtt: I64 = 9223372036854775807
+		var i: I64 = 0
+		for i < self.servers.Len() {
+			let s = self.servers[i]
+			let readable = s.serverType == .RsPrimary || s.serverType == .RsSecondary || s.serverType == .Standalone
+			if readable && s.consecutiveFailures == 0 {
+				if bestIdx < 0 || s.rttMs < bestRtt {
+					bestIdx = i
+					bestRtt = s.rttMs
+				}
+			}
+			i += 1
+		}
+		if bestIdx >= 0 {
+			return .Some(self.servers[bestIdx].endpoint)
+		}
+		.None
+	}
+
+	/// Selects a server matching `pref` (`Primary`, `PrimaryPreferred`, `Secondary`, `SecondaryPreferred`, `Nearest`).
+	pub fun SelectReadServer(self, pref: ReadPreference) -> Endpoint ! Error {
+		match pref {
+			.Primary => self.SelectWriteServer()
+			.PrimaryPreferred => match self.Primary() {
+				.Some(ep) => .Ok(ep)
+				.None => match self.BestSecondary() {
+					.Some(sec) => .Ok(sec)
+					.None => .Err(Failure(.Connect, "mongo: no primary or secondary available"))
+				}
+			}
+			.Secondary => match self.BestSecondary() {
+				.Some(sec) => .Ok(sec)
+				.None => .Err(Failure(.Connect, "mongo: no healthy secondary available"))
+			}
+			.SecondaryPreferred => match self.BestSecondary() {
+				.Some(sec) => .Ok(sec)
+				.None => self.SelectWriteServer()
+			}
+			.Nearest => match self.BestNearest() {
+				.Some(ep) => .Ok(ep)
+				.None => .Err(Failure(.Connect, "mongo: no readable server available"))
+			}
+		}
+	}
+}
+
+/// Returns `true` for MongoDB server error codes indicating primary step-down, shutdown, or failover.
+pub fun IsNotPrimaryOrRecoveringError(code: I64) -> Bool {
+	match code {
+		6 | 7 | 89 | 91 | 189 | 9001 | 10107 | 11600 | 11602 | 13435 | 13436 => true
+		_ => false
+	}
+}
+
+/// Returns `true` if `err` is eligible for automatic failover retry on a read operation.
+pub fun IsRetryableReadError(err: Error) -> Bool {
+	if err.retryable || err.transient {
+		return true
+	}
+	if err.kind == .Connect || err.kind == .Uncertain {
+		return true
+	}
+	IsNotPrimaryOrRecoveringError(err.code)
+}
+
+/// Returns `true` if `err` is eligible for automatic failover retry on a write operation.
+pub fun IsRetryableWriteError(err: Error) -> Bool {
+	if err.retryable || err.transient {
+		return true
+	}
+	if err.kind == .Connect {
+		return true
+	}
+	IsNotPrimaryOrRecoveringError(err.code)
+}
+
+/// Executes `op` against a selected server in `topology`, automatically probing peers and failing over
+/// to a newly elected primary (or secondary per `pref`) when retryable failover errors occur.
+pub fun ExecuteWithFailover[T](
+	var topology: Topology,
+	isWrite: Bool,
+	pref: ReadPreference,
+	maxAttempts: I64,
+	retryEnabled: Bool,
+	probe: (Endpoint) -> bson.Document ! Error,
+	op: (Endpoint) -> T ! Error,
+) -> T ! Error {
+	let limit = if !retryEnabled || maxAttempts < 1 {
+		1
+	} else {
+		maxAttempts
+	}
+	var attempt: I64 = 0
+	var lastErr = Failure(.Connect, "mongo: no topology attempts executed")
+
+	for attempt < limit {
+		let targetRes = if isWrite {
+			topology.SelectWriteServer()
+		} else {
+			topology.SelectReadServer(pref)
+		}
+		var target = match targetRes {
+			.Ok(ep) => ep
+			.Err(_) => {
+				// Refresh topology by probing all known servers.
+				let candidates = topology.Hosts()
+				var ci: I64 = 0
+				for ci < candidates.Len() {
+					let ep = candidates[ci]
+					match probe(ep) {
+						.Ok(doc) => {
+							_ = topology.ApplyHello(ep.Addr(), doc, 1)
+						}
+						.Err(pe) => {
+							topology.MarkServerFailure(ep.Addr(), pe)
+						}
+					}
+					ci += 1
+				}
+				let retrySel = if isWrite {
+					topology.SelectWriteServer()
+				} else {
+					topology.SelectReadServer(pref)
+				}
+				match retrySel {
+					.Ok(ep) => ep
+					.Err(selErr) => return .Err(selErr)
+				}
+			}
+		}
+
+		match op(target) {
+			.Ok(val) => return .Ok(val)
+			.Err(err) => {
+				lastErr = err
+				let retryable = if isWrite {
+					IsRetryableWriteError(err)
+				} else {
+					IsRetryableReadError(err)
+				}
+				if !retryEnabled || !retryable || attempt + 1 >= limit {
+					return .Err(err)
+				}
+				topology.MarkServerFailure(target.Addr(), err)
+				// Probe remaining peers to discover the new primary / healthy member.
+				let peers = topology.Hosts()
+				var pi: I64 = 0
+				for pi < peers.Len() {
+					let ep = peers[pi]
+					if ep != target {
+						match probe(ep) {
+							.Ok(doc) => {
+								_ = topology.ApplyHello(ep.Addr(), doc, 1)
+							}
+							.Err(pe) => {
+								topology.MarkServerFailure(ep.Addr(), pe)
+							}
+						}
+					}
+					pi += 1
+				}
+			}
+		}
+		attempt += 1
+	}
+
+	.Err(lastErr)
+}

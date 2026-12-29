@@ -1,0 +1,408 @@
+@file:When(BuildTarget.IS_TEST)
+
+import mongo.bson
+import std.net
+import std.testing
+import tls
+
+fun MakeHelloReply(
+	primary: String,
+	me: String,
+	setName: String,
+	isPrimary: Bool,
+	isSecondary: Bool,
+	hosts: List[String],
+) -> bson.Document {
+	let hostVals: List[bson.Value] = []
+	for h in hosts {
+		hostVals.Push(.Text(h))
+	}
+	bson.D()
+		.Add("ok", .Double(1.0))
+		.BoolVal("isWritablePrimary", isPrimary)
+		.BoolVal("secondary", isSecondary)
+		.Int("maxWireVersion", 25)
+		.Int("maxBsonObjectSize", 16777216)
+		.Int("maxWriteBatchSize", 100000)
+		.Int("maxMessageSizeBytes", 48000000)
+		.Int("logicalSessionTimeoutMinutes", 30)
+		.Str("setName", setName)
+		.Str("primary", primary)
+		.Str("me", me)
+		.ArrayOf("hosts", hostVals)
+}
+
+fun MakeOpMsgReplyBytes(reqId: I32, replyTo: I32, bodyDoc: bson.Document) -> List[U8] {
+	let encoded = bson.Encode(bodyDoc) ?? ""
+	let totalLen = 21 + encoded.Len()
+	let buf = List[U8].WithCapacity(totalLen)
+	AppendU32LE(buf, totalLen as U32)
+	AppendU32LE(buf, reqId as U32)
+	AppendU32LE(buf, replyTo as U32)
+	AppendU32LE(buf, OP_MSG as U32)
+	AppendU32LE(buf, 0u32)
+	buf.Push(0u8)
+	buf.AppendSlice(encoded.Bytes())
+	buf
+}
+
+fun ReadExactTls(var stream: tls.TlsStream, count: I64) -> List[U8] ! String {
+	let out = List[U8].WithCapacity(count)
+	for out.Len() < count {
+		let left = count - out.Len()
+		let chunk = match stream.ReadTyped(if left > 4096 { 4096 } else { left }) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e.ToString())
+		}
+		if chunk.Len() == 0 {
+			return .Err("eof")
+		}
+		out.AppendSlice(chunk.AsSlice())
+	}
+	.Ok(out)
+}
+
+@Test
+fun TestEndpointParsingAndTlsOptionsValidation(t: ^testing.Test) {
+	match ParseEndpoint("mongo1.internal:27018", 27017) {
+		.Ok(ep) => {
+			t.Equal(ep.host, "mongo1.internal")
+			t.Equal(ep.port, 27018)
+			t.Equal(ep.Addr(), "mongo1.internal:27018")
+		}
+		.Err(e) => t.Fail("ParseEndpoint failed: " + e.message)
+	}
+	match ParseEndpoint("mongo2.internal", 27017) {
+		.Ok(ep) => {
+			t.Equal(ep.host, "mongo2.internal")
+			t.Equal(ep.port, 27017)
+		}
+		.Err(e) => t.Fail("ParseEndpoint default port failed: " + e.message)
+	}
+	match ParseEndpoint("[::1]:27019", 27017) {
+		.Ok(ep) => {
+			t.Equal(ep.host, "::1")
+			t.Equal(ep.port, 27019)
+			t.Equal(ep.Addr(), "[::1]:27019")
+		}
+		.Err(e) => t.Fail("ParseEndpoint IPv6 failed: " + e.message)
+	}
+
+	let badEndpoints = [
+		"", ":27017", "host:0", "host:70000", "host:abc", "bad host:27017", "::1:27017",
+	]
+	for b in badEndpoints {
+		match ParseEndpoint(b, 27017) {
+			.Ok(_) => t.Fail("expected error for bad endpoint: " + b)
+			.Err(e) => t.Assert(e.kind == .Invalid)
+		}
+	}
+
+	let badTls = Options{ tls: TlsOptions{ enabled: true; rootCaPem: "not-a-pem-cert" } }
+	match Open(badTls) {
+		.Ok(_) => t.Fail("expected Invalid error for malformed root CA PEM")
+		.Err(e) => t.Assert(e.kind == .Invalid)
+	}
+}
+
+@Test
+fun TestHelloAndIsMasterTopologyDiscovery(t: ^testing.Test) {
+	let hosts = ["rs0-a:27017", "rs0-b:27017", "rs0-c:27017"]
+	let helloDoc = MakeHelloReply("rs0-a:27017", "rs0-a:27017", "rs0", true, false, hosts)
+	let info = match ParseHelloTopology(helloDoc, "rs0") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseHelloTopology failed: " + e.message)
+			return
+		}
+	}
+	t.Assert(info.isWritablePrimary)
+	t.Equal(info.setName, "rs0")
+	t.Equal(info.primary, "rs0-a:27017")
+	t.Equal(info.hosts.Len(), 3)
+	t.Assert(info.serverType == .RsPrimary)
+	t.Equal(info.maxWireVersion, 25)
+
+	// Legacy isMaster response is also recognized cleanly.
+	let legacyDoc = bson.D()
+		.Add("ok", .Double(1.0))
+		.BoolVal("ismaster", true)
+		.Int("maxWireVersion", 25)
+		.Str("setName", "rs0")
+		.Str("primary", "rs0-b:27017")
+	let legacyInfo = match ParseHelloTopology(legacyDoc, "rs0") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("legacy isMaster parse failed: " + e.message)
+			return
+		}
+	}
+	t.Assert(legacyInfo.isWritablePrimary)
+	t.Assert(legacyInfo.serverType == .RsPrimary)
+
+	// Replica set name mismatch must be rejected.
+	match ParseHelloTopology(helloDoc, "wrong-rs") {
+		.Ok(_) => t.Fail("expected Unsupported error on replicaSet mismatch")
+		.Err(e) => t.Assert(e.kind == .Unsupported)
+	}
+}
+
+@Test
+fun TestReplicaSetPrimaryFailoverAndReadPreferenceRouting(t: ^testing.Test) {
+	let hosts = ["node1:27017", "node2:27017", "node3:27017"]
+	var topo = match Topology.FromSeeds(["node1:27017"], "rs0") {
+		.Ok(tp) => tp
+		.Err(e) => {
+			t.Fail("FromSeeds failed: " + e.message)
+			return
+		}
+	}
+
+	// Initial discovery: node1 is primary (rtt=10ms), node2 secondary (rtt=3ms), node3 secondary (rtt=25ms).
+	_ = match topo.ApplyHello("node1:27017", MakeHelloReply("node1:27017", "node1:27017", "rs0", true, false, hosts), 10) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ApplyHello node1 failed: " + e.message)
+			return
+		}
+	}
+	_ = match topo.ApplyHello("node2:27017", MakeHelloReply("node1:27017", "node2:27017", "rs0", false, true, hosts), 3) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ApplyHello node2 failed: " + e.message)
+			return
+		}
+	}
+	_ = match topo.ApplyHello("node3:27017", MakeHelloReply("node1:27017", "node3:27017", "rs0", false, true, hosts), 25) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ApplyHello node3 failed: " + e.message)
+			return
+		}
+	}
+
+	t.Equal(topo.Hosts().Len(), 3)
+	t.Equal(topo.SetName(), "rs0")
+	// Verify ReadPreference routing before failover.
+	match topo.SelectReadServer(.Primary) {
+		.Ok(ep) => t.Equal(ep.host, "node1")
+		.Err(e) => t.Fail("Primary select failed: " + e.message)
+	}
+	match topo.SelectReadServer(.Secondary) {
+		.Ok(ep) => t.Equal(ep.host, "node2")
+		.Err(e) => t.Fail("Secondary select failed: " + e.message)
+	}
+	match topo.SelectReadServer(.Nearest) {
+		.Ok(ep) => t.Equal(ep.host, "node2")
+		.Err(e) => t.Fail("Nearest select failed: " + e.message)
+	}
+
+	// Simulate primary step-down: node1 returns 10107 (NotWritablePrimary), node2 is elected new primary!
+	let probeFn: (Endpoint) -> bson.Document ! Error = (ep) => {
+		if ep.host == "node1" {
+			return .Err(Failure(.Connect, "node1 unreachable"))
+		}
+		if ep.host == "node2" {
+			return .Ok(MakeHelloReply("node2:27017", "node2:27017", "rs0", true, false, hosts))
+		}
+		.Ok(MakeHelloReply("node2:27017", "node3:27017", "rs0", false, true, hosts))
+	}
+
+	let calls = box 0
+	let writeOp: (Endpoint) -> String ! Error = (ep) => {
+		*calls += 1
+		if ep.host == "node1" {
+			return .Err(Error{
+				kind: .Server
+				code: 10107
+				message: "not writable primary"
+				retryable: true
+			})
+		}
+		.Ok("written@" + ep.host)
+	}
+
+	let writeRes = ExecuteWithFailover[String](var topo, true, .Primary, 3, true, probeFn, writeOp)
+	match writeRes {
+		.Ok(s) => t.Equal(s, "written@node2")
+		.Err(e) => t.Fail("ExecuteWithFailover write failed: " + e.message)
+	}
+	t.Equal(*calls, 2)
+	match topo.Primary() {
+		.Some(p) => t.Equal(p.host, "node2")
+		.None => t.Fail("expected node2 to be promoted as primary")
+	}
+
+	// Non-retryable Duplicate key error (11000) must NOT be retried.
+	let dupCalls = box 0
+	let dupOp: (Endpoint) -> String ! Error = (_ep) => {
+		*dupCalls += 1
+		.Err(Error{ kind: .Duplicate; code: 11000; message: "duplicate key" })
+	}
+	match ExecuteWithFailover[String](var topo, true, .Primary, 3, true, probeFn, dupOp) {
+		.Ok(_) => t.Fail("expected duplicate error")
+		.Err(e) => t.Assert(e.kind == .Duplicate)
+	}
+	t.Equal(*dupCalls, 1)
+
+	// When retryEnabled=false, transient primary error surfaces immediately without retry.
+	let noRetryCalls = box 0
+	let transientOp: (Endpoint) -> String ! Error = (_ep) => {
+		*noRetryCalls += 1
+		.Err(Error{
+			kind: .Server
+			code: 189
+			message: "primary stepped down"
+			retryable: true
+		})
+	}
+	match ExecuteWithFailover[String](var topo, true, .Primary, 3, false, probeFn, transientOp) {
+		.Ok(_) => t.Fail("expected stepped down error")
+		.Err(e) => t.Equal(e.code, 189)
+	}
+	t.Equal(*noRetryCalls, 1)
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestLoopbackTls13HandshakeAndVerification(t: ^testing.Test) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519Typed failed: " + e.ToString())
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TcpListener failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+
+	// Spawn mock TLS 1.3 MongoDB server handling `hello` + `ping` on connection 1,
+	// and accepting connection 2 (which client will reject due to untrusted CA).
+	let srvTask = spawn {
+		// Connection 1: valid TLS 1.3 + OP_MSG hello + ping
+		let tcp1 = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		var tls1 = match tls.TlsServer.AcceptTyped(tcp1, srvCfg) {
+			.Ok(s) => s
+			.Err(_) => {
+				var c = tcp1
+				c.Close()
+				return false
+			}
+		}
+		// Serve 2 OP_MSG commands: hello and ping
+		var reqIdx: I64 = 0
+		for reqIdx < 2 {
+			let hdr = match ReadExactTls(var tls1, 21) {
+				.Ok(b) => b
+				.Err(_) => {
+					tls1.Close()
+					return false
+				}
+			}
+			let totalLen = bson.Read32(String.FromBytes(hdr.AsSlice()), 0) ?? 0
+			let reqId = (bson.Read32(String.FromBytes(hdr.AsSlice()), 4) ?? 0) as I32
+			if totalLen < 26 {
+				tls1.Close()
+				return false
+			}
+			_ = match ReadExactTls(var tls1, totalLen - 21) {
+				.Ok(b) => b
+				.Err(_) => {
+					tls1.Close()
+					return false
+				}
+			}
+			let replyDoc = if reqIdx == 0 {
+				MakeHelloReply(
+					"localhost:" + port.ToString(),
+					"localhost:" + port.ToString(),
+					"rs-tls",
+					true,
+					false,
+					["localhost:" + port.ToString()],
+				)
+			} else {
+				bson.D().Add("ok", .Double(1.0))
+			}
+			let replyBytes = MakeOpMsgReplyBytes((reqIdx + 100) as I32, reqId, replyDoc)
+			match tls1.WriteAllTyped(replyBytes) {
+				.Ok(_) => {}
+				.Err(_) => {
+					tls1.Close()
+					return false
+				}
+			}
+			reqIdx += 1
+		}
+		tls1.Close()
+
+		// Connection 2: client with mismatched SNI / untrusted CA should reject during TLS handshake.
+		if let .Ok(tcp2) = listener.Accept() {
+			match tls.TlsServer.AcceptTyped(tcp2, srvCfg) {
+				.Ok(s) => {
+					var s2 = s
+					s2.Close()
+				}
+				.Err(_) => {
+					var c2 = tcp2
+					c2.Close()
+				}
+			}
+		}
+		true
+	}
+
+	// 1. Valid TLS 1.3 connection with trusted CA PEM and SNI="localhost".
+	let client = match Open(Options{
+		host: "127.0.0.1"
+		port: port
+		replicaSet: "rs-tls"
+		tls: TlsOptions{ enabled: true; serverName: "localhost"; rootCaPem: certPem }
+	}) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Open TLS client failed: " + e.message)
+			return
+		}
+	}
+	t.Assert(client.IsTlsEnabled())
+	match client.Ping() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("TLS Ping failed: " + e.message)
+	}
+	client.Close()
+
+	// 2. SNI hostname mismatch must fail closed with Connect error (never downgrade to plaintext).
+	let badSniClient = match Open(Options{
+		host: "127.0.0.1"
+		port: port
+		tls: TlsOptions{ enabled: true; serverName: "wrong.example.com"; rootCaPem: certPem }
+	}) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Open bad SNI client failed: " + e.message)
+			return
+		}
+	}
+	match badSniClient.Ping() {
+		.Ok(_) => t.Fail("expected TLS handshake failure on SNI mismatch")
+		.Err(e) => t.Assert(e.kind == .Connect)
+	}
+	badSniClient.Close()
+
+	t.Assert(srvTask.Join(), "TLS loopback mock MongoDB server failed")
+}

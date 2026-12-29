@@ -109,10 +109,10 @@ fun Abort(tx: ^Tx) {
 }
 
 fun Reconnect(client: Client, conn: ^Connection) -> Unit ! Error {
-	conn.socket.Close()
+	conn.Close()
 	var fresh = try client.Dial()
 	if !fresh.server.transactions {
-		fresh.socket.Close()
+		fresh.Close()
 		return .Err(Failure(.Unsupported, "mongo: transactions unavailable"))
 	}
 	fresh.session = conn.session

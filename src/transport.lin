@@ -1,0 +1,179 @@
+//! Unified plaintext TCP / native pure-Lin TLS 1.3 transport for MongoDB connections.
+
+import std.net
+import std.time
+import tls
+
+/// TLS 1.3 configuration for MongoDB connections (e.g., MongoDB Atlas or TLS-enabled replica sets).
+pub struct TlsOptions {
+	pub enabled: Bool = false
+	pub serverName: String = ""
+	pub rootCaPem: String = ""
+	pub insecureSkipVerify: Bool = false
+}
+
+def TlsOptions {
+	/// Returns default disabled TLS options.
+	pub fun Disabled() -> TlsOptions {
+		TlsOptions{}
+	}
+
+	/// Returns TLS 1.3 enabled options with strict X.509 certificate and SNI verification.
+	pub fun Enabled() -> TlsOptions {
+		TlsOptions{ enabled: true }
+	}
+
+	/// Validates custom root CA PEM (if provided) before dialing.
+	pub fun Validate(self) -> Unit ! Error {
+		if !self.enabled {
+			return .Ok(.())
+		}
+		if self.rootCaPem.Len() > 0 {
+			var cfg = tls.TlsClientConfig.Default()
+			match cfg.AddRootCaPemTyped(self.rootCaPem) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(Failure(.Invalid, "mongo: invalid TLS root CA PEM: " + e.ToString()))
+			}
+		}
+		.Ok(.())
+	}
+}
+
+enum MongoTransport {
+	Plain(net.TcpStream)
+	Tls(tls.TlsStream)
+}
+
+fun PerformTlsHandshake(tcp: net.TcpStream, dialHost: String, tlsOpts: TlsOptions, ioMs: I64) -> tls.TlsStream ! Error {
+	let sni = if tlsOpts.serverName != "" {
+		tlsOpts.serverName
+	} else {
+		dialHost
+	}
+	var cfg = tls.TlsClientConfig.Default()
+	cfg.serverName = sni
+	cfg.insecureSkipVerify = tlsOpts.insecureSkipVerify
+	if ioMs > 0 {
+		cfg.readTimeoutMs = ioMs
+		cfg.writeTimeoutMs = ioMs
+	}
+	if tlsOpts.rootCaPem.Len() > 0 {
+		match cfg.AddRootCaPemTyped(tlsOpts.rootCaPem) {
+			.Ok(_) => {}
+			.Err(e) => {
+				var c = tcp
+				c.Close()
+				return .Err(Failure(.Invalid, "mongo: invalid TLS root CA PEM: " + e.ToString()))
+			}
+		}
+	}
+	match tls.TlsClient.HandshakeTyped(tcp, sni, cfg) {
+		.Ok(stream) => .Ok(stream)
+		.Err(e) => {
+			var c = tcp
+			c.Close()
+			.Err(Failure(.Connect, "mongo: TLS 1.3 handshake failed: " + e.ToString()))
+		}
+	}
+}
+
+def MongoTransport {
+	fun IsTls(self) -> Bool {
+		match self {
+			.Tls(_) => true
+			.Plain(_) => false
+		}
+	}
+
+	fun ReadChunk(var self, out: List[U8], max: I64, timeoutMs: I64) -> I64 ! String {
+		match *self {
+			.Plain(s0) => {
+				var s = s0
+				s.SetReadTimeout(time.Duration.FromMillis(timeoutMs))
+				let res = s.Read(out, max)
+				*self = MongoTransport.Plain(s)
+				match res {
+					.Ok(n) => .Ok(n)
+					.Err(e) => .Err(e.ToString())
+				}
+			}
+			.Tls(s0) => {
+				var t = s0
+				let res = t.ReadTyped(max)
+				*self = MongoTransport.Tls(t)
+				match res {
+					.Ok(chunk) => {
+						if chunk.Len() == 0 {
+							return .Ok(0)
+						}
+						out.AppendSlice(chunk.AsSlice())
+						.Ok(chunk.Len())
+					}
+					.Err(e) => .Err(e.ToString())
+				}
+			}
+		}
+	}
+
+	fun WriteAll(var self, data: Slice[U8], start: I64, ioMs: I64) -> Unit ! String {
+		if data.Len() == 0 {
+			return .Ok(.())
+		}
+		match *self {
+			.Plain(s0) => {
+				var s = s0
+				var pos: I64 = 0
+				for pos < data.Len() {
+					let rem = match Remaining(start, ioMs) {
+						.Ok(ms) => ms
+						.Err(e) => {
+							*self = MongoTransport.Plain(s)
+							return .Err(e)
+						}
+					}
+					s.SetWriteTimeout(time.Duration.FromMillis(rem))
+					let n = match s.Write(data[pos..data.Len()]) {
+						.Ok(sent) => sent
+						.Err(e) => {
+							*self = MongoTransport.Plain(s)
+							return .Err(e.ToString())
+						}
+					}
+					if n < 1 {
+						*self = MongoTransport.Plain(s)
+						return .Err("mongo: short write")
+					}
+					pos += n
+				}
+				*self = MongoTransport.Plain(s)
+				.Ok(.())
+			}
+			.Tls(s0) => {
+				var t = s0
+				let tmp = List[U8].WithCapacity(data.Len())
+				tmp.AppendSlice(data)
+				let res = t.WriteAllTyped(tmp)
+				*self = MongoTransport.Tls(t)
+				match res {
+					.Ok(_) => .Ok(.())
+					.Err(e) => .Err(e.ToString())
+				}
+			}
+		}
+	}
+
+	fun Close(var self) {
+		match *self {
+			.Plain(s0) => {
+				var s = s0
+				s.Close()
+				*self = MongoTransport.Plain(s)
+			}
+			.Tls(s0) => {
+				var t = s0
+				t.Close()
+				*self = MongoTransport.Tls(t)
+			}
+		}
+	}
+}
