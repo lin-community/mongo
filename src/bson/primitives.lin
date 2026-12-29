@@ -63,6 +63,7 @@ fun PushU32LE(buf: List[U8], v: U32) {
 	}
 	let s = buf.AsSlice()
 	fixed (s) {
+		// SAFETY: `SetLen(old + 4)` above ensures `s` has length `old + 4`; little-endian host assumed for BSON wire order.
 		unsafe {
 			mem.WriteUnaligned[U32]((s.AsPtr() + old) as *U32, v)
 		}
@@ -79,6 +80,7 @@ fun PushU64LE(buf: List[U8], v: U64) {
 	}
 	let s = buf.AsSlice()
 	fixed (s) {
+		// SAFETY: `SetLen(old + 8)` above ensures `s` has length `old + 8`; little-endian host assumed for BSON wire order.
 		unsafe {
 			mem.WriteUnaligned[U64]((s.AsPtr() + old) as *U64, v)
 		}
@@ -198,6 +200,7 @@ fun IsAsciiRange(raw: Slice[U8], start: I64, end: I64) -> Bool {
 
 @Inline
 fun Bits(value: F64) -> I64 {
+	// SAFETY: `I64` and `F64` are both 8-byte POD primitives; IEEE-754 bit reinterpretation is always valid.
 	unsafe {
 		mem.BitCast[I64, F64](value)
 	}
@@ -205,6 +208,7 @@ fun Bits(value: F64) -> I64 {
 
 @Inline
 fun Real(bitsVal: I64) -> F64 {
+	// SAFETY: `F64` and `I64` are both 8-byte POD primitives; all 64-bit patterns are valid IEEE-754 values.
 	unsafe {
 		mem.BitCast[F64, I64](bitsVal)
 	}

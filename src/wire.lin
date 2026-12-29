@@ -41,6 +41,9 @@ fun AppendU32LE(buf: List[U8], v: U32) {
 
 fun Packet(body: bson.Document, id: I64, maxBytes: I64, sequences: String) -> String ! Error {
 	let data = try EncodeDocument(body, maxBytes)
+	if sequences.Len() > 48000000 || data.Len() > 48000000 - 21 - sequences.Len() {
+		return .Err(Failure(.Invalid, "mongo: OP_MSG packet exceeds 48MB wire limit"))
+	}
 	let totalLen = 21 + data.Len() + sequences.Len()
 	let buf = List[U8].WithCapacity(totalLen)
 	AppendU32LE(buf, totalLen as U32)
@@ -63,13 +66,13 @@ fun CheckHeader(head: String, expected: I64) -> I64 ! String {
 	if raw.Len() != 21 {
 		return .Err("mongo: truncated header")
 	}
-	// SAFETY: `raw.Len() == 21` guarantees offsets 0, 8, 12, 16 have >= 4 readable bytes and offset 20 is in bounds.
 	var size: I64 = 0
 	var replyTo: I64 = 0
 	var opcode: I64 = 0
 	var flags: I64 = 0
 	var section: U8 = 0u8
 	fixed (raw) {
+		// SAFETY: `raw.Len() == 21` guarantees offsets 0, 8, 12, 16 have >= 4 readable bytes and offset 20 is in bounds; little-endian host assumed for MongoDB wire order.
 		unsafe {
 			let p = raw.AsPtr()
 			size = mem.ReadUnaligned[U32](p as *U32) as I32 as I64

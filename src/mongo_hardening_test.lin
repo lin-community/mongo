@@ -1,0 +1,156 @@
+//! Adversarial OP_MSG wire framing, BSON limit/corruption, and concurrent `--race` stress tests for `mongo`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import mongo.bson
+import std.testing
+
+@Test
+fun TestWireOpMsgMalformedLimitsAndTruncation(t: ^testing.Test) {
+	// Boundary: MAX_REPLY (16842752) accepted; MAX_REPLY + 1 rejected fail-closed.
+	let atMax = Header(MAX_REPLY as I32, 7, OP_MSG as I32, 0, false)
+	t.Equal(t.AssertOk(CheckHeader(atMax, 7)), MAX_REPLY - 21)
+
+	let overMax = Header((MAX_REPLY + 1) as I32, 7, OP_MSG as I32, 0, false)
+	_ = t.AssertErr(CheckHeader(overMax, 7))
+
+	// Truncated header at every length 0..20 rejected.
+	var cut: I64 = 0
+	for cut < 21 {
+		_ = t.AssertErr(CheckHeader(atMax.Slice(0, cut), 7))
+		cut += 1
+	}
+
+	// Non-zero OP_MSG flags (checksumPresent/moreToCome/exhaustAllowed) rejected fail-closed.
+	_ = t.AssertErr(CheckHeader(Header(26, 7, OP_MSG as I32, 1, false), 7))
+	_ = t.AssertErr(CheckHeader(Header(26, 7, OP_MSG as I32, 65536, false), 7))
+
+	// Oversized document rejected before framing.
+	let bigStr = StringBuilder.WithCapacity(256)
+	var i: I64 = 0
+	for i < 256 {
+		bigStr.AppendByte(b'x')
+		i += 1
+	}
+	let bigDoc = bson.D().Str("payload", bigStr.Build())
+	_ = t.AssertErr(Packet(bigDoc, 1, 64, ""))
+}
+
+@Test
+fun TestBsonAdversarialBoundsAndDuplicateKeyRejection(t: ^testing.Test) {
+	// 1. Trailing bytes after valid empty document rejected.
+	let emptyDoc = t.AssertOk(bson.Encode(bson.D()))
+	_ = t.AssertErr(bson.Decode(emptyDoc + "\0"))
+
+	// 2. Truncated document at every byte prefix rejected.
+	var cut: I64 = 0
+	for cut < emptyDoc.Len() {
+		_ = t.AssertErr(bson.Decode(emptyDoc.Slice(0, cut)))
+		cut += 1
+	}
+
+	// 3. Invalid UTF-8 in BSON string value rejected.
+	let badUtf8Bytes: List[U8] = [
+		14u8, 0u8, 0u8, 0u8, 2u8, b'a', 0u8, 3u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFEu8, 0u8, 0u8,
+	]
+	// doc len = 14
+	// string tag + key "a\0"
+	// string len = 3 (2 bytes + NUL)
+	// invalid UTF-8 + NUL
+	// doc terminator (total 15 -> patch len to 15)
+	badUtf8Bytes.Set(0, 15u8)
+	_ = t.AssertErr(bson.Decode(String.FromBytes(badUtf8Bytes.AsSlice())))
+
+	// 4. Duplicate key inside single BSON document rejected.
+	let dupKeyBytes: List[U8] = [
+		19u8, 0u8, 0u8, 0u8, 16u8, b'k', 0u8, 1u8, 0u8, 0u8, 0u8, 16u8, b'k', 0u8, 2u8, 0u8, 0u8,
+		0u8, 0u8,
+	]
+	// doc len = 19
+	// int32 "k": 1 (7 bytes)
+	// int32 "k": 2 (7 bytes)
+	// terminator (4 + 7 + 7 + 1 = 19)
+	_ = t.AssertErr(bson.Decode(String.FromBytes(dupKeyBytes.AsSlice())))
+
+	// 5. Depth limit enforced fail-closed.
+	var nested = bson.D().Int("leaf", 1)
+	var d: I64 = 0
+	for d < 8 {
+		nested = bson.D().Doc("n", nested)
+		d += 1
+	}
+	let encodedNested = t.AssertOk(bson.Encode(nested))
+	_ = t.AssertErr(bson.DecodeWith(encodedNested, bson.Limits{ depth: 4 }))
+	_ = t.AssertOk(bson.DecodeWith(encodedNested, bson.Limits{ depth: 16 }))
+
+	// 6. Item limit enforced fail-closed.
+	let many = bson.D()
+	var k: I64 = 0
+	for k < 10 {
+		_ = many.Int("k" + k.ToString(), k as I32)
+		k += 1
+	}
+	let encMany = t.AssertOk(bson.Encode(many))
+	_ = t.AssertErr(bson.DecodeWith(encMany, bson.Limits{ items: 5 }))
+	_ = t.AssertOk(bson.DecodeWith(encMany, bson.Limits{ items: 10 }))
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentBsonAndWireCodecRaceStress(t: ^testing.Test) {
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		let tk = spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < 200 {
+				let doc = bson.D()
+					.Str("worker", "w-" + wid.ToString())
+					.Int("seq", i as I32)
+					.Add("score", .Double(i as F64 * 1.25))
+					.Add("active", .Boolean(i % 2 == 0))
+				match Packet(doc, i + 1, 65536, "") {
+					.Ok(pkt) => {
+						let head = pkt.Slice(0, 21)
+						let body = pkt.Slice(21, pkt.Len())
+						match CheckHeader(head, 0) {
+							.Ok(_) => {
+								match bson.Decode(body) {
+									.Ok(dec) => {
+										if dec.fields.Len() != 4 {
+											ok = false
+											break
+										}
+									}
+									.Err(_) => {
+										ok = false
+										break
+									}
+								}
+							}
+							.Err(_) => {
+								ok = false
+								break
+							}
+						}
+					}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				i += 1
+			}
+			ok
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	var wi: I64 = 0
+	for wi < tasks.Len() {
+		t.Assert(tasks[wi].Join(), "concurrent mongo BSON/wire codec worker must succeed")
+		wi += 1
+	}
+}

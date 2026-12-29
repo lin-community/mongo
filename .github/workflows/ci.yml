@@ -20,6 +20,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
+      - name: Configure Git LF (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - name: Install Lin (Unix)
@@ -39,18 +44,60 @@ jobs:
           irm https://linlang-dev.github.io/lin/install.ps1 | iex
           Add-Content -Path $env:GITHUB_PATH -Value "$HOME\.lin\bin"
 
+      - name: Verify Lin version
+        run: lin --version
+
+      - name: Fetch dependencies
+        run: lin fetch --locked .
+
       - name: Format check
-        run: lin fmt --check
+        run: lin fmt --check .
 
       - name: Static check
-        run: lin check --deny-warnings
+        run: lin check --deny-warnings --include-tests .
 
-      - name: Run tests (Unix)
-        if: runner.os != 'Windows'
+      - name: Cross-target check (Linux)
+        if: runner.os == 'Linux'
         shell: bash
-        run: '"$HOME/.lin/bin/lin" test'
+        run: |
+          lin check --deny-warnings --target x86_64-linux .
+          lin check --deny-warnings --target x86_64-windows .
 
-      - name: Run tests (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: lin test
+      - name: Run tests
+        run: lin test --no-cache -v .
+
+      - name: Race tests (Linux)
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --race -v .
+
+      - name: Pure-Lin boundary and safety scan (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link' src/ --exclude='*_test.lin'; then
+            echo "::error::Non-pure construct detected in non-test src/"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import pathlib, re, sys
+          missing = []
+          for p in sorted(pathlib.Path("src").rglob("*.lin")):
+              if p.name.endswith("_test.lin") or p.name.endswith("_bench_test.lin"):
+                  continue
+              lines = p.read_text(encoding="utf-8").splitlines()
+              for i, line in enumerate(lines):
+                  s = line.strip()
+                  if s.startswith("//"):
+                      continue
+                  if re.search(r"\bunsafe\b", line):
+                      ctx = "\n".join(lines[max(0, i - 3):i + 1])
+                      if "SAFETY:" not in ctx:
+                          missing.append(f"{p}:{i + 1}: {s}")
+          if missing:
+              print("ERROR: unsafe usage missing // SAFETY: comment:")
+              for m in missing:
+                  print(" ", m)
+              sys.exit(1)
+          print("All non-test unsafe usages annotated with // SAFETY:.")
+          PY
