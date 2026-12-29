@@ -1,0 +1,365 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import mongo.bson
+import smart_socket
+import std.sync
+import std.testing
+import tls
+
+fun MakeFrameFromDoc(reqId: I32, respTo: I32, doc: bson.Document) -> MongoOpMsgFrame {
+	let encoded = bson.Encode(doc) ?? ""
+	let body = List[U8].WithCapacity(encoded.Len())
+	body.AppendSlice(encoded.Bytes())
+	MongoOpMsgFrame{
+		requestId: reqId
+		responseTo: respTo
+		flagBits: 0u32
+		bodyBson: body
+		extraSections: []
+	}
+}
+
+@Test
+fun TestMongoOpMsgProtocolFragmentedStickyAndBounds(t: ^testing.Test) {
+	let proto = MongoOpMsgProtocol(512)
+	let dec = proto.decode
+	let enc = proto.encode
+
+	let f1 = MakeFrameFromDoc(10 as I32, 0 as I32, bson.D().Int("ping", 1).Str("$db", "admin"))
+	let f2 = MakeFrameFromDoc(11 as I32, 0 as I32, bson.D().Int("hello", 1).Str("$db", "admin"))
+	var wire = List[U8].WithCapacity(128)
+	t.Assert(enc(f1, var wire).IsOk())
+	t.Assert(enc(f2, var wire).IsOk())
+
+	var rb = smart_socket.ReadBuffer.New(16, 2048)
+	// Feed partial 3-byte length -> incomplete, cursor unchanged
+	t.Assert(rb.Append(wire.AsSlice()[0..3]).IsOk())
+	match dec(var rb) {
+		.Ok(.None) => {}
+		_ => t.Fail("expected None for partial 3-byte OP_MSG length")
+	}
+	t.Equal(rb.ReadableLen(), 3)
+
+	// Feed remaining bytes of both sticky OP_MSG packets
+	t.Assert(rb.Append(wire.AsSlice()[3..wire.Len()]).IsOk())
+	match dec(var rb) {
+		.Ok(.Some(d1)) => {
+			t.Equal(d1.requestId, 10 as I32)
+			let doc1 = d1.DecodeBody(4096) ?? bson.D()
+			t.Equal(doc1.Number("ping") ?? 0, 1)
+		}
+		_ => t.Fail("expected first decoded OP_MSG frame")
+	}
+	match dec(var rb) {
+		.Ok(.Some(d2)) => {
+			t.Equal(d2.requestId, 11 as I32)
+			let doc2 = d2.DecodeBody(4096) ?? bson.D()
+			t.Equal(doc2.Number("hello") ?? 0, 1)
+		}
+		_ => t.Fail("expected second decoded OP_MSG frame")
+	}
+	t.Equal(rb.ReadableLen(), 0)
+
+	// Length < 26 must fail with Protocol
+	let tooSmall = List[U8].WithCapacity(4)
+	AppendU32LE(tooSmall, 20u32)
+	t.Assert(rb.Append(tooSmall.AsSlice()).IsOk())
+	match dec(var rb) {
+		.Err(e) => t.Assert(e.kind == .Protocol)
+		_ => t.Fail("expected Protocol error for OP_MSG length < 26")
+	}
+	rb.Clear()
+
+	// Oversized length must fail fast with LimitExceeded before waiting for body
+	let tooBig = List[U8].WithCapacity(4)
+	AppendU32LE(tooBig, 1024u32)
+	t.Assert(rb.Append(tooBig.AsSlice()).IsOk())
+	match dec(var rb) {
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+		_ => t.Fail("expected LimitExceeded for oversized OP_MSG")
+	}
+	rb.Clear()
+
+	// Wrong opcode must fail with Protocol
+	let wrongOp = List[U8].WithCapacity(26)
+	AppendU32LE(wrongOp, 26u32)
+	AppendU32LE(wrongOp, 1u32)
+	AppendU32LE(wrongOp, 0u32)
+	AppendU32LE(wrongOp, 2012u32) // not OP_MSG
+	AppendU32LE(wrongOp, 0u32)
+	wrongOp.Push(0u8)
+	AppendU32LE(wrongOp, 5u32)
+	wrongOp.Push(0u8)
+	t.Assert(rb.Append(wrongOp.AsSlice()).IsOk())
+	match dec(var rb) {
+		.Err(e) => t.Assert(e.kind == .Protocol)
+		_ => t.Fail("expected Protocol error for wrong opcode")
+	}
+}
+
+@Test
+fun TestMongoZeroCopyPoolAndBatchShared(t: ^testing.Test) {
+	let pool = MongoFrameBufferPool.New(4, 4096)
+	let b1 = pool.Acquire(128)
+	b1.Push(1u8)
+	pool.Release(b1)
+	let b2 = pool.Acquire(128)
+	t.Equal(b2.Len(), 0)
+	pool.Release(b2)
+	let st = pool.Stats()
+	t.Equal(st.0, 1)
+	t.Equal(st.1, 1)
+	t.Equal(st.2, 1)
+
+	let batch = match EncodeOpMsgBatchShared([
+		MakeFrameFromDoc(1 as I32, 0 as I32, bson.D().Int("ping", 1).Str("$db", "admin")),
+		MakeFrameFromDoc(2 as I32, 0 as I32, bson.D().Int("hello", 1).Str("$db", "admin")),
+	]) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail("EncodeOpMsgBatchShared failed: " + e.ToString())
+			return
+		}
+	}
+	let rb = box smart_socket.ReadBuffer.New(128, 4096)
+	t.Assert((*rb).Append(batch.AsSlice()).IsOk())
+	let reqIds = List[I32].New()
+	let decoded = match DecodeMongoOpMsgZeroCopy(rb, 4096, (reqId, _respTo, _flags, body) => {
+		reqIds.Push(reqId)
+		t.Assert(body.Len() >= 5)
+		.Ok(.())
+	}) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("DecodeMongoOpMsgZeroCopy failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(decoded, 2)
+	t.Equal(reqIds[0], 1 as I32)
+	t.Equal(reqIds[1], 2 as I32)
+	t.Equal((*rb).ReadableLen(), 0)
+}
+
+@Test
+fun TestMongoSmartSocketLoopbackMockE2E(t: ^testing.Test) {
+	let pool = MongoFrameBufferPool.Default()
+	let srvProc = smart_socket.MessageProcessor[MongoOpMsgFrame].FromHandler { session, req =>
+		let cmd = match req.DecodeBody(65_536) {
+			.Ok(d) => d
+			.Err(_) => return
+		}
+		if let .Some(_) = cmd.Number("hello") {
+			let reply = bson.D()
+				.Add("ok", .Double(1.0))
+				.BoolVal("isWritablePrimary", true)
+				.Int("maxWireVersion", 25)
+				.Str("setName", "rs-smart")
+			if let .Ok(sh) = EncodeOpMsgReplyShared((req.requestId as I64 + 100) as I32, req.requestId, reply, 65_536) {
+				_ = WriteOpMsgShared(session, sh)
+			}
+		} else if let .Some(_) = cmd.Number("ping") {
+			let reply = bson.D().Add("ok", .Double(1.0)).Str("echo", "pong-smart")
+			let frame = MakeFrameFromDoc((req.requestId as I64 + 100) as I32, req.requestId, reply)
+			_ = WriteOpMsgPooled(session, pool, frame)
+		} else {
+			let reply = bson.D().Add("ok", .Double(1.0)).Int("n", 1)
+			if let .Ok(sh) = EncodeOpMsgReplyShared((req.requestId as I64 + 100) as I32, req.requestId, reply, 65_536) {
+				_ = WriteOpMsgShared(session, sh)
+			}
+		}
+	}
+
+	var srv = smart_socket.QuickServer[MongoOpMsgFrame].New(MongoOpMsgProtocol(65_536), srvProc)
+	t.Assert(srv.Listen("127.0.0.1", 0u16).IsOk())
+	defer {
+		srv.Shutdown()
+	}
+	t.Assert(srv.Start().IsOk())
+
+	let rxCh = Channel[MongoOpMsgFrame].New(16)
+	let cliProc = smart_socket.MessageProcessor[MongoOpMsgFrame].FromHandler { _s, frame =>
+		_ = rxCh.TrySend(frame)
+	}
+	var cli = smart_socket.QuickClient[MongoOpMsgFrame].New(MongoOpMsgProtocol(65_536), cliProc)
+	let session = match cli.Connect("127.0.0.1:" + srv.Port().ToString()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("QuickClient Connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		cli.Close()
+	}
+
+	// 1. Send hello via zero-copy SharedBytes
+	let helloShared = match EncodeOpMsgCommandShared("admin", bson.D().Int("hello", 1), 1 as I32, 65_536) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail("EncodeOpMsgCommandShared failed: " + e.message)
+			return
+		}
+	}
+	t.Assert(WriteOpMsgShared(session, helloShared).IsOk())
+	t.Assert(session.Flush(3000).IsOk())
+
+	let helloResp = match rxCh.RecvTimeoutMs(5000) {
+		.Ok(f) => f
+		_ => {
+			t.Fail("timed out waiting for hello reply")
+			return
+		}
+	}
+	t.Equal(helloResp.responseTo, 1 as I32)
+	let helloDoc = match helloResp.DecodeBody(65_536) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("hello DecodeBody failed: " + e.message)
+			return
+		}
+	}
+	t.Equal(helloDoc.Text("setName") ?? "", "rs-smart")
+	t.Assert(helloDoc.Flag("isWritablePrimary") ?? false)
+
+	// 2. Send pipelined ping + insert batch in ONE zero-copy SharedBytes write
+	let batchShared = match EncodeOpMsgBatchShared([
+		MakeFrameFromDoc(2 as I32, 0 as I32, bson.D().Int("ping", 1).Str("$db", "admin")),
+		MakeFrameFromDoc(3 as I32, 0 as I32, bson.D().Str("insert", "users").Str("$db", "app")),
+	]) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail("EncodeOpMsgBatchShared failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(WriteOpMsgShared(session, batchShared).IsOk())
+	t.Assert(session.Flush(3000).IsOk())
+
+	let r2 = match rxCh.RecvTimeoutMs(5000) {
+		.Ok(f) => f
+		_ => {
+			t.Fail("timed out waiting for ping reply")
+			return
+		}
+	}
+	let r3 = match rxCh.RecvTimeoutMs(5000) {
+		.Ok(f) => f
+		_ => {
+			t.Fail("timed out waiting for insert reply")
+			return
+		}
+	}
+	t.Equal(r2.responseTo, 2 as I32)
+	t.Equal((r2.DecodeBody(65_536) ?? bson.D()).Text("echo") ?? "", "pong-smart")
+	t.Equal(r3.responseTo, 3 as I32)
+	t.Equal((r3.DecodeBody(65_536) ?? bson.D()).Number("n") ?? 0, 1)
+}
+
+@Test
+fun TestMongoSmartSocketTlsCustomTransportHook(t: ^testing.Test) {
+	let srvTlsCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519Typed failed: " + e.ToString())
+			return
+		}
+	}
+	let caPem = tls.EncodePemBlock("CERTIFICATE", srvTlsCfg.certChainDer[0])
+
+	let srvProc = smart_socket.MessageProcessor[MongoOpMsgFrame].FromHandler { session, req =>
+		let reply = bson.D().Add("ok", .Double(1.0)).Str("transport", "tls-custom")
+		if let .Ok(sh) = EncodeOpMsgReplyShared((req.requestId as I64 + 50) as I32, req.requestId, reply, 65_536) {
+			_ = WriteOpMsgShared(session, sh)
+		}
+	}
+
+	var srv = smart_socket.QuickServer[MongoOpMsgFrame]
+		.New(MongoOpMsgProtocol(65_536), srvProc)
+		.WithTransportAdapter(BuildMongoTlsServerAdapter(srvTlsCfg))
+	t.Assert(srv.Listen("127.0.0.1", 0u16).IsOk())
+	defer {
+		srv.Shutdown()
+	}
+	t.Assert(srv.Start().IsOk())
+
+	let tlsOpts = TlsOptions{ enabled: true; serverName: "localhost"; rootCaPem: caPem }
+	let customTr = match DialMongoTlsCustomTransport("127.0.0.1", srv.Port() as I64, tlsOpts, 5000) {
+		.Ok(tr) => tr
+		.Err(e) => {
+			t.Fail("DialMongoTlsCustomTransport failed: " + e.message)
+			return
+		}
+	}
+
+	let rxCh = Channel[MongoOpMsgFrame].New(4)
+	let opts = smart_socket.ServerOptions{}
+	let session = smart_socket.Session.New(1, "127.0.0.1", true, opts, .None, .None)
+	let cliProc = smart_socket.MessageProcessor[MongoOpMsgFrame].FromHandler { _s, frame =>
+		_ = rxCh.TrySend(frame)
+	}
+	let wg = sync.WaitGroup.New()
+	wg.Add(1)
+	_ = spawn {
+		smart_socket.RunCustomSession(
+			session,
+			customTr,
+			opts,
+			MongoOpMsgProtocol(65_536),
+			List[smart_socket.Plugin[MongoOpMsgFrame]].New(),
+			cliProc,
+		)
+		wg.Done()
+	}
+
+	let pingShared = match EncodeOpMsgCommandShared("admin", bson.D().Int("ping", 1), 77 as I32, 65_536) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail("EncodeOpMsgCommandShared failed: " + e.message)
+			session.Close(true)
+			wg.Wait()
+			return
+		}
+	}
+	t.Assert(WriteOpMsgShared(session, pingShared).IsOk())
+	let resp = match rxCh.RecvTimeoutMs(5000) {
+		.Ok(f) => f
+		_ => {
+			t.Fail("timed out waiting for TLS OP_MSG reply")
+			session.Close(true)
+			wg.Wait()
+			return
+		}
+	}
+	t.Equal(resp.responseTo, 77 as I32)
+	let doc = resp.DecodeBody(65_536) ?? bson.D()
+	t.Equal(doc.Text("transport") ?? "", "tls-custom")
+	session.Close(true)
+	wg.Wait()
+}
+
+@Bench
+fun BenchMongoOpMsgProtocolZeroCopyDecode(b: ^testing.Bench) {
+	let batch = match EncodeOpMsgBatchShared([
+		MakeFrameFromDoc(1 as I32, 0 as I32, bson.D().Int("hello", 1).Str("$db", "admin")),
+		MakeFrameFromDoc(2 as I32, 0 as I32, bson.D().Int("ping", 1).Str("$db", "admin")),
+		MakeFrameFromDoc(3 as I32, 0 as I32, bson.D().Str("find", "orders").Int("limit", 10).Str("$db", "app")),
+	]) {
+		.Ok(sh) => sh
+		.Err(_) => return
+	}
+	let wire = batch.AsSlice()
+	let rb = box smart_socket.ReadBuffer.New(512, 4096)
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		_ = (*rb).Append(wire)
+		let count = match DecodeMongoOpMsgZeroCopy(rb, 65_536, (_reqId, _respTo, _flags, body) => {
+			b.Keep(body.Len())
+			.Ok(.())
+		}) {
+			.Ok(n) => n
+			.Err(_) => 0
+		}
+		b.Keep(count)
+	}
+}

@@ -1,0 +1,488 @@
+//! Unified `smart-socket` wire/framing transport adapter for MongoDB `OP_MSG` (`2013`).
+//!
+//! Provides:
+//! - `MongoOpMsgProtocol`: `smart_socket.Protocol[MongoOpMsgFrame]` zero-copy 4-byte LE
+//!   `MsgHeader` + `OP_MSG` framing directly on `smart_socket.ReadBuffer`.
+//! - `DecodeMongoOpMsgZeroCopy`: zero-allocation slice callback decoder over `ReadBuffer`.
+//! - `MongoFrameBufferPool`: bounded mutex-guarded pool of reusable frame buffers (`--race` clean).
+//! - `SharedBytes` write helpers (`EncodeOpMsgCommandShared`, `EncodeOpMsgReplyShared`,
+//!   `EncodeOpMsgBatchShared`, `WriteOpMsgShared`, `WriteOpMsgPooled`).
+//! - TLS 1.3 `CustomTransport` hooks (`WrapMongoTlsTransport`, `BuildMongoTlsServerAdapter`,
+//!   `DialMongoTlsCustomTransport`) backed by `lin-community/tls`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import core.mem
+import mongo.bson
+import smart_socket
+import std.net
+import std.time
+import tls
+
+/// Default maximum MongoDB `OP_MSG` wire message length (48 MiB).
+pub const MONGO_MAX_OP_MSG_BYTES: I64 = 48_000_000
+
+/// Default maximum number of frame buffers retained in `MongoFrameBufferPool`.
+pub const MONGO_FRAME_POOL_MAX_ITEMS: I64 = 64
+
+/// Default maximum backing capacity (bytes) of any buffer retained in `MongoFrameBufferPool`.
+pub const MONGO_FRAME_POOL_MAX_CAP: I64 = 65_536
+
+/// Decoded MongoDB `OP_MSG` (`opCode = 2013`) wire frame.
+pub struct MongoOpMsgFrame {
+	pub requestId: I32
+	pub responseTo: I32
+	pub flagBits: U32
+	pub bodyBson: List[U8]
+	pub extraSections: List[U8]
+}
+
+def MongoOpMsgFrame {
+	/// Decodes the section-0 BSON body document with `maxBsonBytes` safety limit.
+	pub fun DecodeBody(self, maxBsonBytes: I64) -> bson.Document ! Error {
+		let limit = if maxBsonBytes > 0 {
+			maxBsonBytes
+		} else {
+			MAX_REPLY
+		}
+		let raw = String.FromBytes(self.bodyBson.AsSlice())
+		match bson.DecodeWith(raw, bson.Limits{ bytes: limit }) {
+			.Ok(doc) => .Ok(doc)
+			.Err(e) => .Err(Failure(.Protocol, "mongo: OP_MSG BSON decode failed: " + e))
+		}
+	}
+}
+
+/// Bounded pool of reusable MongoDB `OP_MSG` wire buffers minimizing per-command allocations.
+pub struct MongoFrameBufferPool {
+	buffers: Mutex[List[List[U8]]]
+	maxItems: I64
+	maxBufCap: I64
+	hits: ^atomic.I64
+	misses: ^atomic.I64
+}
+
+def MongoFrameBufferPool {
+	/// Creates a bounded `MongoFrameBufferPool` with explicit item and capacity ceilings.
+	pub fun New(maxItems: I64, maxBufCap: I64) -> MongoFrameBufferPool {
+		let items = if maxItems > 0 {
+			maxItems
+		} else {
+			MONGO_FRAME_POOL_MAX_ITEMS
+		}
+		let cap = if maxBufCap > 0 {
+			maxBufCap
+		} else {
+			MONGO_FRAME_POOL_MAX_CAP
+		}
+		MongoFrameBufferPool{
+			buffers: Mutex[List[List[U8]]].New(List[List[U8]].WithCapacity(items))
+			maxItems: items
+			maxBufCap: cap
+			hits: box atomic.I64.New(0)
+			misses: box atomic.I64.New(0)
+		}
+	}
+
+	/// Creates a `MongoFrameBufferPool` with default ceilings (`64` items, `64 KiB` max capacity).
+	pub fun Default() -> MongoFrameBufferPool {
+		MongoFrameBufferPool.New(MONGO_FRAME_POOL_MAX_ITEMS, MONGO_FRAME_POOL_MAX_CAP)
+	}
+
+	/// Acquires a cleared buffer from the pool, or allocates one with `capHint` on miss.
+	pub fun Acquire(self, capHint: I64) -> List[U8] {
+		let got: ?List[U8] = self.buffers.With { list =>
+			if (*list).Len() > 0 {
+				let idx = (*list).Len() - 1
+				let b = (*list)[idx]
+				_ = (*list).Pop()
+				.Some(b)
+			} else {
+				.None
+			}
+		}
+		match got {
+			.Some(b) => {
+				b.Clear()
+				_ = (*self.hits).FetchAdd(1)
+				b
+			}
+			.None => {
+				_ = (*self.misses).FetchAdd(1)
+				let cap = if capHint > 0 { capHint } else { 1024 }
+				List[U8].WithCapacity(cap)
+			}
+		}
+	}
+
+	/// Returns `buf` to the pool if within `maxBufCap` and `maxItems` bounds.
+	pub fun Release(self, buf: List[U8]) {
+		if buf.Cap() > self.maxBufCap {
+			return
+		}
+		buf.Clear()
+		self.buffers.With { list =>
+			if (*list).Len() < self.maxItems {
+				(*list).Push(buf)
+			}
+		}
+	}
+
+	/// Returns `(hits, misses, currentlyPooled)` pool statistics.
+	pub fun Stats(self) -> struct(I64, I64, I64) {
+		let pooled = self.buffers.With(list => (*list).Len())
+		.((*self.hits).Load(), (*self.misses).Load(), pooled)
+	}
+}
+
+@Inline
+fun ReadSliceU32LE(sl: Slice[U8], off: I64) -> U32 {
+	// SAFETY: callers validate `0 <= off` and `sl.Len() - off >= 4`.
+	fixed (sl) {
+		unsafe {
+			mem.ReadUnaligned[U32]((sl.AsPtr() + off) as *U32)
+		}
+	}
+}
+
+fun EffectiveMaxMongoMessageBytes(maxMessageBytes: I64) -> I64 {
+	if maxMessageBytes <= 0 || maxMessageBytes > MONGO_MAX_OP_MSG_BYTES {
+		MONGO_MAX_OP_MSG_BYTES
+	} else {
+		maxMessageBytes
+	}
+}
+
+fun EncodeMongoOpMsgInto(frame: MongoOpMsgFrame, out: List[U8], maxLen: I64) -> Unit ! smart_socket.SocketError {
+	let bodyLen = frame.bodyBson.Len()
+	if bodyLen < 5 {
+		return .Err(smart_socket.SocketError.New(.InvalidInput, "mongo: OP_MSG body BSON must be >= 5 bytes"))
+	}
+	let totalLen = 21 + bodyLen + frame.extraSections.Len()
+	if totalLen > maxLen {
+		return .Err(smart_socket.SocketError.New(
+			.LimitExceeded,
+			"mongo: OP_MSG length " + totalLen.ToString() + " exceeds maxMessageBytes " + maxLen.ToString(),
+		))
+	}
+	out.Reserve(totalLen)
+	AppendU32LE(out, totalLen as U32)
+	AppendU32LE(out, frame.requestId as U32)
+	AppendU32LE(out, frame.responseTo as U32)
+	AppendU32LE(out, OP_MSG as U32)
+	AppendU32LE(out, frame.flagBits)
+	out.Push(0u8)
+	out.AppendSlice(frame.bodyBson.AsSlice())
+	if frame.extraSections.Len() > 0 {
+		out.AppendSlice(frame.extraSections.AsSlice())
+	}
+	.Ok(.())
+}
+
+/// Builds a `smart_socket.Protocol[MongoOpMsgFrame]` codec for MongoDB 4-byte LE `MsgHeader`
+/// + `OP_MSG` (`2013`) framing directly on `smart_socket.ReadBuffer`.
+///
+/// Validates message length (`26 <= messageLength <= maxMessageBytes`) before allocating and
+/// leaves the read cursor untouched on incomplete half-packets.
+pub fun MongoOpMsgProtocol(maxMessageBytes: I64) -> smart_socket.Protocol[MongoOpMsgFrame] {
+	let maxLen = EffectiveMaxMongoMessageBytes(maxMessageBytes)
+	smart_socket.Protocol[MongoOpMsgFrame]{
+		decode: (var rb) => {
+			if rb.ReadableLen() < 4 {
+				return .Ok(.None)
+			}
+			let sl = rb.ReadableSlice()
+			let totalLen = ReadSliceU32LE(sl, 0) as I32 as I64
+			if totalLen < 26 {
+				return .Err(smart_socket.SocketError.New(.Protocol, "mongo: invalid OP_MSG length (< 26): " + totalLen.ToString()))
+			}
+			if totalLen > maxLen {
+				return .Err(smart_socket.SocketError.New(
+					.LimitExceeded,
+					"mongo: OP_MSG length " + totalLen.ToString() + " exceeds maxMessageBytes " + maxLen.ToString(),
+				))
+			}
+			if rb.ReadableLen() < totalLen {
+				return .Ok(.None)
+			}
+			let reqId = ReadSliceU32LE(sl, 4) as I32
+			let respTo = ReadSliceU32LE(sl, 8) as I32
+			let opcode = ReadSliceU32LE(sl, 12) as I32 as I64
+			let flagBits = ReadSliceU32LE(sl, 16)
+			let sectionKind = sl[20]
+			if opcode != OP_MSG {
+				return .Err(smart_socket.SocketError.New(.Protocol, "mongo: expected OP_MSG opcode (2013)"))
+			}
+			if sectionKind != 0u8 {
+				return .Err(smart_socket.SocketError.New(.Protocol, "mongo: expected OP_MSG section kind 0"))
+			}
+			let docLen = ReadSliceU32LE(sl, 21) as I32 as I64
+			if docLen < 5 || 21 + docLen > totalLen {
+				return .Err(smart_socket.SocketError.New(.Protocol, "mongo: invalid OP_MSG section-0 BSON length"))
+			}
+			let bodyEnd = 21 + docLen
+			let bodyBson = List[U8].WithCapacity(docLen)
+			bodyBson.AppendSlice(sl[21..bodyEnd])
+			let extraLen = totalLen - bodyEnd
+			let extra = List[U8].WithCapacity(extraLen)
+			if extraLen > 0 {
+				extra.AppendSlice(sl[bodyEnd..totalLen])
+			}
+			rb.Consume(totalLen)
+			.Ok(.Some(MongoOpMsgFrame{
+				requestId: reqId
+				responseTo: respTo
+				flagBits: flagBits
+				bodyBson: bodyBson
+				extraSections: extra
+			}))
+		}
+		encode: (frame, var out) => EncodeMongoOpMsgInto(frame, out, maxLen)
+	}
+}
+
+/// Decodes all complete MongoDB `OP_MSG` frames from `rb` with zero heap allocation.
+///
+/// Invokes `onFrame(requestId, responseTo, flagBits, bodyBsonSlice)` with a zero-copy
+/// read-only slice into `rb` before advancing the read cursor. Returns decoded frame count.
+pub fun DecodeMongoOpMsgZeroCopy(
+	rb: ^smart_socket.ReadBuffer,
+	maxMessageBytes: I64,
+	onFrame: (I32, I32, U32, Slice[U8]) -> Unit ! smart_socket.SocketError,
+) -> I64 ! smart_socket.SocketError {
+	let maxLen = EffectiveMaxMongoMessageBytes(maxMessageBytes)
+	var count: I64 = 0
+	for true {
+		if (*rb).ReadableLen() < 4 {
+			break
+		}
+		let sl = (*rb).ReadableSlice()
+		let totalLen = ReadSliceU32LE(sl, 0) as I32 as I64
+		if totalLen < 26 {
+			return .Err(smart_socket.SocketError.New(.Protocol, "mongo: invalid OP_MSG length (< 26)"))
+		}
+		if totalLen > maxLen {
+			return .Err(smart_socket.SocketError.New(.LimitExceeded, "mongo: OP_MSG exceeds maxMessageBytes"))
+		}
+		if (*rb).ReadableLen() < totalLen {
+			break
+		}
+		let reqId = ReadSliceU32LE(sl, 4) as I32
+		let respTo = ReadSliceU32LE(sl, 8) as I32
+		let opcode = ReadSliceU32LE(sl, 12) as I32 as I64
+		let flagBits = ReadSliceU32LE(sl, 16)
+		if opcode != OP_MSG || sl[20] != 0u8 {
+			return .Err(smart_socket.SocketError.New(.Protocol, "mongo: invalid OP_MSG header or section"))
+		}
+		let docLen = ReadSliceU32LE(sl, 21) as I32 as I64
+		if docLen < 5 || 21 + docLen > totalLen {
+			return .Err(smart_socket.SocketError.New(.Protocol, "mongo: invalid OP_MSG section-0 BSON length"))
+		}
+		let bodySlice = sl[21..21 + docLen]
+		try onFrame(reqId, respTo, flagBits, bodySlice)
+		(*rb).Consume(totalLen)
+		count += 1
+	}
+	.Ok(count)
+}
+
+/// Encodes a MongoDB `OP_MSG` command document (attaching `$db`) directly into immutable
+/// `smart_socket.SharedBytes` for zero-copy writing.
+pub fun EncodeOpMsgCommandShared(
+	database: String,
+	command: bson.Document,
+	requestId: I32,
+	maxBsonBytes: I64,
+) -> smart_socket.SharedBytes ! Error {
+	let limit = if maxBsonBytes > 0 {
+		maxBsonBytes
+	} else {
+		16_777_216
+	}
+	let doc = command.Copy().Str("$db", database)
+	let encoded = try EncodeDocument(doc, limit)
+	let totalLen = 21 + encoded.Len()
+	var buf = List[U8].WithCapacity(totalLen)
+	AppendU32LE(buf, totalLen as U32)
+	AppendU32LE(buf, requestId as U32)
+	AppendU32LE(buf, 0u32)
+	AppendU32LE(buf, OP_MSG as U32)
+	AppendU32LE(buf, 0u32)
+	buf.Push(0u8)
+	buf.AppendSlice(encoded.Bytes())
+	.Ok(smart_socket.SharedBytes.FromOwned(var buf))
+}
+
+/// Encodes a MongoDB `OP_MSG` reply document directly into immutable `smart_socket.SharedBytes`.
+pub fun EncodeOpMsgReplyShared(
+	requestId: I32,
+	responseTo: I32,
+	reply: bson.Document,
+	maxBsonBytes: I64,
+) -> smart_socket.SharedBytes ! Error {
+	let limit = if maxBsonBytes > 0 {
+		maxBsonBytes
+	} else {
+		16_777_216
+	}
+	let encoded = try EncodeDocument(reply, limit)
+	let totalLen = 21 + encoded.Len()
+	var buf = List[U8].WithCapacity(totalLen)
+	AppendU32LE(buf, totalLen as U32)
+	AppendU32LE(buf, requestId as U32)
+	AppendU32LE(buf, responseTo as U32)
+	AppendU32LE(buf, OP_MSG as U32)
+	AppendU32LE(buf, 0u32)
+	buf.Push(0u8)
+	buf.AppendSlice(encoded.Bytes())
+	.Ok(smart_socket.SharedBytes.FromOwned(var buf))
+}
+
+/// Coalesces a batch of `MongoOpMsgFrame` messages into a single contiguous immutable `SharedBytes`.
+pub fun EncodeOpMsgBatchShared(frames: List[MongoOpMsgFrame]) -> smart_socket.SharedBytes ! smart_socket.SocketError {
+	var totalBytes: I64 = 0
+	var i: I64 = 0
+	for i < frames.Len() {
+		totalBytes += 21 + frames[i].bodyBson.Len() + frames[i].extraSections.Len()
+		i += 1
+	}
+	var buf = List[U8].WithCapacity(totalBytes)
+	i = 0
+	for i < frames.Len() {
+		try EncodeMongoOpMsgInto(frames[i], buf, MONGO_MAX_OP_MSG_BYTES)
+		i += 1
+	}
+	.Ok(smart_socket.SharedBytes.FromOwned(var buf))
+}
+
+/// Enqueues an immutable `smart_socket.SharedBytes` `OP_MSG` payload onto `session` with zero copy.
+pub fun WriteOpMsgShared(
+	session: smart_socket.Session,
+	shared: smart_socket.SharedBytes,
+) -> Unit ! smart_socket.SocketError {
+	session.WriteShared(shared)
+}
+
+/// Frames a single `MongoOpMsgFrame` using a pooled buffer from `pool`, writes it to `session`,
+/// and immediately returns the buffer to `pool`.
+pub fun WriteOpMsgPooled(
+	session: smart_socket.Session,
+	pool: MongoFrameBufferPool,
+	frame: MongoOpMsgFrame,
+) -> Unit ! smart_socket.SocketError {
+	let est = 21 + frame.bodyBson.Len() + frame.extraSections.Len()
+	let buf = pool.Acquire(est)
+	match EncodeMongoOpMsgInto(frame, buf, MONGO_MAX_OP_MSG_BYTES) {
+		.Ok(_) => {
+			let res = session.Write(buf.AsSlice())
+			pool.Release(buf)
+			res
+		}
+		.Err(e) => {
+			pool.Release(buf)
+			.Err(e)
+		}
+	}
+}
+
+fun IsMongoTlsTimeoutMessage(msg: String) -> Bool {
+	let lo = msg.ToAsciiLower()
+	lo.Contains("timed out") || lo.Contains("timeout") || lo.Contains("would block") || lo.Contains("again")
+}
+
+/// Wraps a `lin-community/tls` TLS 1.3 `TlsStream` into a `smart_socket.CustomTransport`
+/// driven by `smart_socket.RunCustomSession`'s single-owner I/O loop (`--race` clean).
+pub fun WrapMongoTlsTransport(stream: tls.TlsStream) -> smart_socket.CustomTransport {
+	let tsBox = box stream
+	smart_socket.CustomTransport{
+		readInto: (dst, maxChunk) => {
+			match (*tsBox).ReadIo(dst, maxChunk) {
+				.Ok(n) => .Ok(n)
+				.Err(e) => {
+					if e.kind == .TimedOut || e.kind == .WouldBlock || IsMongoTlsTimeoutMessage(e.message) {
+						.Err(smart_socket.SocketError.New(.Timeout, e.message))
+					} else {
+						.Err(smart_socket.SocketError.New(.Tls, e.message))
+					}
+				}
+			}
+		}
+		writeAll: (data) => {
+			var off: I64 = 0
+			let total = data.Len()
+			for off < total {
+				match (*tsBox).WriteIo(data[off..total]) {
+					.Ok(w) => {
+						if w <= 0 {
+							return .Err(smart_socket.SocketError.New(.Tls, "mongo: short TLS write"))
+						}
+						off += w
+					}
+					.Err(e) => return .Err(smart_socket.SocketError.New(.Tls, e.message))
+				}
+			}
+			.Ok(.())
+		}
+		setReadTimeoutMs: (ms) => {
+			if ms > 0 {
+				(*tsBox).SetReadTimeout(time.Duration.FromMillis(ms))
+			} else {
+				(*tsBox).SetReadTimeout(time.Duration.Zero())
+			}
+		}
+		close: () => { (*tsBox).Close() }
+	}
+}
+
+/// Builds a `smart_socket.QuickServer.WithTransportAdapter` hook for native TLS 1.3 MongoDB
+/// sessions backed by `lin-community/tls`.
+pub fun BuildMongoTlsServerAdapter(tlsCfg: tls.TlsServerConfig) -> (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError {
+	(tcp0: net.TcpStream) => {
+		var tcp = tcp0
+		_ = tcp.SetNoDelay(true)
+		tcp.SetReadTimeout(time.Duration.FromMillis(10_000))
+		tcp.SetWriteTimeout(time.Duration.FromMillis(10_000))
+		match tls.TlsServer.AcceptTyped(tcp, tlsCfg) {
+			.Ok(ts) => .Ok(WrapMongoTlsTransport(ts))
+			.Err(e) => .Err(smart_socket.SocketError.New(.Tls, e.ToString()))
+		}
+	}
+}
+
+/// Dials a TLS 1.3 MongoDB endpoint using `TlsOptions` and returns a `smart_socket.CustomTransport`
+/// ready for `smart_socket.RunCustomSession`.
+pub fun DialMongoTlsCustomTransport(
+	host: String,
+	port: I64,
+	tlsOpts: TlsOptions,
+	ioMs: I64,
+) -> smart_socket.CustomTransport ! Error {
+	if host.Len() == 0 {
+		return .Err(Failure(.Invalid, "mongo: host must not be empty"))
+	}
+	if port <= 0 || port > 65535 {
+		return .Err(Failure(.Invalid, "mongo: invalid port"))
+	}
+	try tlsOpts.Validate()
+	let addr = match net.SocketAddr.FromHostPort(host, port as U16) {
+		.Some(a) => a
+		.None => {
+			let ips = match net.Resolve(host) {
+				.Ok(list) => list
+				.Err(e) => return .Err(Failure(.Connect, "mongo: DNS resolve failed: " + e.ToString()))
+			}
+			if ips.Len() == 0 {
+				return .Err(Failure(.Connect, "mongo: DNS resolve returned no addresses"))
+			}
+			net.SocketAddr.New(ips[0], port as U16)
+		}
+	}
+	var tcp = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => return .Err(Failure(.Connect, "mongo: TCP connect failed: " + e.ToString()))
+	}
+	_ = tcp.SetNoDelay(true)
+	let tlsStream = try PerformTlsHandshake(tcp, host, tlsOpts, ioMs)
+	.Ok(WrapMongoTlsTransport(tlsStream))
+}

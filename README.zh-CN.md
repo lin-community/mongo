@@ -7,7 +7,7 @@
 ## 环境要求
 
 - Lin `>= 0.22.0`
-- 纯 Lin 依赖：`"lin-community/tls" = ">=0.5.0"`
+- 纯 Lin 依赖：`"lin-community/tls" = ">=0.5.0"`、`"lin-community/smart-socket" = "^0.2.3"`
 
 ## 核心特性
 
@@ -18,7 +18,7 @@
   - 提供 `Client.DiscoverTopology()`、`IsNotPrimaryOrRecoveringError`、`IsRetryableReadError`、`IsRetryableWriteError` 与 `ExecuteWithFailover`，实现主节点自动重新发现与可重试读写路由。
 - **BSON 编解码器（`mongo.bson`）**：有序 `Document`，覆盖完整 BSON 类型，强制执行边界与嵌套深度限制。
 - **SCRAM-SHA-256（`mongo.scram`）**：实现 RFC 5802 客户端认证、服务端签名校验，并通过 `std.rand` 获取操作系统 CSPRNG 随机数。
-- **有界连接池与 OP_MSG 线协议**：并发安全连接池（`PoolStats`）、`Client.IsTlsEnabled()`、`OP_MSG` 帧封装、游标遍历与自动 `killCursors` 清理，以及事务/操作观察器（`ObserveTransactions`、`ObserveOperations`）。
+- **有界连接池、OP_MSG 线协议与 `smart-socket` 适配器（`src/smart_transport.lin`）**：并发安全连接池（`PoolStats`）、`Client.IsTlsEnabled()`、`OP_MSG` 帧封装、游标遍历与自动 `killCursors` 清理、事务/操作观察器（`ObserveTransactions`、`ObserveOperations`），以及 `MongoOpMsgProtocol`（基于 `smart_socket.ReadBuffer` 的 4 字节小端 `MsgHeader` + `OP_MSG` 零拷贝分帧）、`DecodeMongoOpMsgZeroCopy`、`MongoFrameBufferPool`、`SharedBytes` 写入助手（`EncodeOpMsgCommandShared`、`EncodeOpMsgBatchShared`）与 TLS 1.3 `CustomTransport` 钩子（`WrapMongoTlsTransport`、`BuildMongoTlsServerAdapter`、`DialMongoTlsCustomTransport`）。
 - **CRUD、快照事务与跨集合 `BulkWrite`**：提供 `Find`、`FindOne`、`Insert`、`Update`、`UpdateMany`、`Delete`、快照隔离多文档事务（`WithTransaction`）、瞬态错误与 `UnknownTransactionCommitResult` 提交重试，以及 MongoDB 8.0+ 有序跨集合 `Tx.BulkWrite`。
 - **100% 纯 Lin（`[pure]`）**：零 FFI、零 C 驱动依赖。
 

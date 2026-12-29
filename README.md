@@ -7,7 +7,7 @@ Pure-Lin MongoDB 8.0+ wire protocol driver built on `std.net`, `std.rand`, and `
 ## Requirements
 
 - Lin `>= 0.22.0`
-- Pure-Lin dependency: `"lin-community/tls" = ">=0.5.0"`
+- Pure-Lin dependencies: `"lin-community/tls" = ">=0.5.0"`, `"lin-community/smart-socket" = "^0.2.3"`
 
 ## Features
 
@@ -18,7 +18,7 @@ Pure-Lin MongoDB 8.0+ wire protocol driver built on `std.net`, `std.rand`, and `
   - Exposes `Client.DiscoverTopology()`, `IsNotPrimaryOrRecoveringError`, `IsRetryableReadError`, `IsRetryableWriteError`, and `ExecuteWithFailover` for automatic primary rediscovery and retryable read/write routing.
 - **BSON Codec (`mongo.bson`)**: Ordered `Document`, full BSON type coverage, strict bounds/depth limits, and corpus-verified encoding & decoding.
 - **SCRAM-SHA-256 (`mongo.scram`)**: RFC 5802 client authentication with server signature verification and OS CSPRNG nonces via `std.rand`.
-- **Connection Pool & OP_MSG Wire Protocol**: Concurrency-safe bounded pool (`PoolStats`), `Client.IsTlsEnabled()`, `OP_MSG` framing, cursor iteration with automatic `killCursors` cleanup, and transaction observers (`ObserveTransactions`, `ObserveOperations`).
+- **Connection Pool, OP_MSG Wire Protocol & `smart-socket` Adapter (`src/smart_transport.lin`)**: Concurrency-safe bounded pool (`PoolStats`), `Client.IsTlsEnabled()`, `OP_MSG` framing, cursor iteration with automatic `killCursors` cleanup, transaction observers (`ObserveTransactions`, `ObserveOperations`), plus `MongoOpMsgProtocol` (zero-copy 4-byte LE `MsgHeader` + `OP_MSG` framing on `smart_socket.ReadBuffer`), `DecodeMongoOpMsgZeroCopy`, `MongoFrameBufferPool`, `SharedBytes` writers (`EncodeOpMsgCommandShared`, `EncodeOpMsgBatchShared`), and TLS 1.3 `CustomTransport` hooks (`WrapMongoTlsTransport`, `BuildMongoTlsServerAdapter`, `DialMongoTlsCustomTransport`).
 - **CRUD, Transactions & BulkWrite**: `Find`, `FindOne`, `Insert`, `Update`, `UpdateMany`, `Delete`, snapshot-isolated multi-document transactions (`WithTransaction`), transient error retries, commit retry on `UnknownTransactionCommitResult`, and MongoDB 8.0+ ordered cross-collection `Tx.BulkWrite`.
 - **100% Pure Lin (`[pure]`)**: Zero FFI, zero C drivers.
 
