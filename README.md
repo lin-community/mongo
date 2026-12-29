@@ -1,33 +1,39 @@
+English | [简体中文](README.zh-CN.md)
+
 # mongo
 
-Pure-Lin MongoDB 8.0+ driver built on `std.net` and `std.rand`, featuring a full BSON codec (`mongo.bson`), SCRAM-SHA-256 authentication (`mongo.scram`), bounded connection pooling, CRUD helpers, cross-collection `BulkWrite`, and snapshot transactions with `UnknownTransactionCommitResult` handling.
+Pure-Lin MongoDB 8.0+ wire protocol driver built on `std.net`, `std.rand`, and `lin-community/tls`, featuring native TLS 1.3, replica set topology discovery with primary failover, a full BSON codec (`mongo.bson`), SCRAM-SHA-256 authentication (`mongo.scram`), bounded connection pooling, CRUD helpers, cross-collection `BulkWrite`, and snapshot transactions with `UnknownTransactionCommitResult` handling.
 
-基于 `std.net` 与 `std.rand` 的纯 [Lin](https://github.com/linlang-dev/lin) MongoDB 8.0+ 驱动，提供完整的 BSON 编解码器（`mongo.bson`）、SCRAM-SHA-256 认证（`mongo.scram`）、有界连接池、常用 CRUD、跨集合 `BulkWrite` 以及支持 `UnknownTransactionCommitResult` 重试的快照事务。
+## Requirements
 
----
+- Lin `>= 0.22.0`
+- Pure-Lin dependency: `"lin-community/tls" = ">=0.5.0"`
 
-## Features / 特性
+## Features
 
-- **Native Pure-Lin TLS 1.3 (`TlsOptions`)**: Connects to TLS-enabled MongoDB / Atlas clusters with strict SNI & X.509 verification (`lin-community/tls`), optional custom root CA PEM bundles, and fail-closed handshakes (never downgrades to plaintext).
-- **Replica Set Topology Discovery & Failover (`Topology`, `ExecuteWithFailover`)**: Parses `hello` / legacy `isMaster` responses (`hosts`, `primary`, `setName`, `isWritablePrimary`, `maxWireVersion`), supports all five `ReadPreference` modes (`Primary`, `PrimaryPreferred`, `Secondary`, `SecondaryPreferred`, `Nearest`), and automatically discovers newly elected primaries on failover errors with retryable read/write routing.
+- **Native Pure-Lin TLS 1.3 (`TlsOptions`)**: Connects to TLS-enabled MongoDB / Atlas clusters with strict SNI & X.509 verification (`lin-community/tls >=0.5.0`), optional custom root CA PEM bundles, and fail-closed handshakes (never downgrades to plaintext).
+- **Replica Set Topology Discovery & Failover (`Topology`, `ExecuteWithFailover`)**:
+  - Parses `hello` / legacy `isMaster` responses (`hosts`, `primary`, `setName`, `isWritablePrimary`, `maxWireVersion`) via `ParseHelloTopology` and `Topology.FromSeeds` / `ApplyHello` / `MarkServerFailure`.
+  - Supports all five `ReadPreference` modes (`Primary`, `PrimaryPreferred`, `Secondary`, `SecondaryPreferred`, `Nearest`) and `ServerType` classification (`Unknown`, `Standalone`, `RsPrimary`, `RsSecondary`, `RsArbiter`, `RsOther`).
+  - Exposes `Client.DiscoverTopology()`, `IsNotPrimaryOrRecoveringError`, `IsRetryableReadError`, `IsRetryableWriteError`, and `ExecuteWithFailover` for automatic primary rediscovery and retryable read/write routing.
 - **BSON Codec (`mongo.bson`)**: Ordered `Document`, full BSON type coverage, strict bounds/depth limits, and corpus-verified encoding & decoding.
 - **SCRAM-SHA-256 (`mongo.scram`)**: RFC 5802 client authentication with server signature verification and OS CSPRNG nonces via `std.rand`.
-- **Connection Pool & OP_MSG Wire Protocol (`mongo`)**: Concurrency-safe bounded pool, `OP_MSG` framing, cursor iteration with automatic `killCursors` cleanup, and transaction observers.
-- **Transactions & BulkWrite**: Snapshot-isolated multi-document transactions (`WithTransaction`), transient error retries, commit retry on `UnknownTransactionCommitResult`, and MongoDB 8.0+ ordered cross-collection `Tx.BulkWrite`.
-- **Pure Lin / 纯 Lin 实现**: Depends only on pure-Lin `lin-community/tls` (`>=0.5.0`) and standard library.
+- **Connection Pool & OP_MSG Wire Protocol**: Concurrency-safe bounded pool (`PoolStats`), `Client.IsTlsEnabled()`, `OP_MSG` framing, cursor iteration with automatic `killCursors` cleanup, and transaction observers (`ObserveTransactions`, `ObserveOperations`).
+- **CRUD, Transactions & BulkWrite**: `Find`, `FindOne`, `Insert`, `Update`, `UpdateMany`, `Delete`, snapshot-isolated multi-document transactions (`WithTransaction`), transient error retries, commit retry on `UnknownTransactionCommitResult`, and MongoDB 8.0+ ordered cross-collection `Tx.BulkWrite`.
+- **100% Pure Lin (`[pure]`)**: Zero FFI, zero C drivers.
 
----
-
-## Installation / 安装
+## Installation
 
 ```toml
 [dependencies]
-"lin-community/mongo" = "^0.1.0"
+"lin-community/mongo" = "0.1.2"
 ```
 
----
+```bash
+lin fetch
+```
 
-## Quick Start / 快速开始
+## Quick Start
 
 ```lin
 import mongo
@@ -38,6 +44,11 @@ pub fun Example() -> Unit ! mongo.Error {
 		host: "127.0.0.1"
 		port: 27017
 		database: "app"
+		// Optional replica set & TLS 1.3:
+		// seeds: ["node1.example.com:27017", "node2.example.com:27017"]
+		// replicaSet: "rs0"
+		// readPreference: .SecondaryPreferred
+		// tls: mongo.TlsOptions.Enabled()
 	}
 	let client = try mongo.Open(opts)
 	defer { client.Close() }
@@ -53,16 +64,28 @@ pub fun Example() -> Unit ! mongo.Error {
 }
 ```
 
----
+### Topology Discovery
 
-## Development / 开发与测试
+```lin
+import mongo
+
+pub fun InspectCluster(client: mongo.Client) -> Unit ! mongo.Error {
+	let topo = try client.DiscoverTopology()
+	if let .Some(primary) = topo.Primary() {
+		Println("primary=" + primary.Addr() + " set=" + topo.SetName())
+	}
+	.Ok(.())
+}
+```
+
+## Development & Verification
 
 ```bash
 lin fmt --check
 lin check --deny-warnings
-lin test
+lin test --no-cache
 ```
 
-## License / 许可证
+## License
 
 [Apache-2.0](LICENSE)
