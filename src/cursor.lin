@@ -1,6 +1,6 @@
 import mongo.bson
 
-type CommandFn = (bson.Document) -> bson.Document ! Error
+alias CommandFn = (bson.Document) -> bson.Document ! Error
 
 fun BatchSize(left: I64) -> I32 {
 	if left > 64 {

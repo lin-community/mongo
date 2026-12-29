@@ -12,7 +12,7 @@ pub struct TransactionSample {
 	pub transaction: Bool = true
 }
 
-pub type TransactionObserver = (TransactionSample) -> Unit
+pub alias TransactionObserver = (TransactionSample) -> Unit
 
 def Client {
 	/// The copy shares the same pool. The observer runs after releasing the slot.
