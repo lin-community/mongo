@@ -28,63 +28,46 @@ pub fun Little32(v: I32) -> String {
 }
 
 @Inline
+@NoGC
 fun ReadU32LEAt(raw: Slice[U8], at: I64) -> U32 {
 	if at < 0 || raw.Len() - at < 4 {
 		panic "bson: ReadU32LEAt out of bounds"
 	}
-	// SAFETY: overflow-safe subtraction check above guarantees 4 readable bytes at `at`.
-	fixed (raw) {
-		unsafe {
-			mem.ReadUnaligned[U32]((raw.AsPtr() + at) as *U32)
-		}
-	}
+	(raw[at] as U32) | ((raw[at + 1] as U32) << 8u32) | ((raw[at + 2] as U32) << 16u32) |
+		((raw[at + 3] as U32) << 24u32)
 }
 
 @Inline
+@NoGC
 fun ReadU64LEAt(raw: Slice[U8], at: I64) -> U64 {
 	if at < 0 || raw.Len() - at < 8 {
 		panic "bson: ReadU64LEAt out of bounds"
 	}
-	// SAFETY: overflow-safe subtraction check above guarantees 8 readable bytes at `at`.
-	fixed (raw) {
-		unsafe {
-			mem.ReadUnaligned[U64]((raw.AsPtr() + at) as *U64)
-		}
-	}
+	let lo = (raw[at] as U64) | ((raw[at + 1] as U64) << 8u64) | ((raw[at + 2] as U64) << 16u64) |
+		((raw[at + 3] as U64) << 24u64)
+	let hi = ((raw[at + 4] as U64) << 32u64) | ((raw[at + 5] as U64) << 40u64) |
+		((raw[at + 6] as U64) << 48u64) | ((raw[at + 7] as U64) << 56u64)
+	lo | hi
 }
 
 @Inline
 fun PushU32LE(buf: List[U8], v: U32) {
-	let old = buf.Len()
-	buf.Reserve(4)
-	// SAFETY: Reserve(4) guarantees capacity >= old + 4; all 4 bytes are overwritten immediately.
-	unsafe {
-		buf.SetLen(old + 4)
-	}
-	let s = buf.AsSlice()
-	fixed (s) {
-		// SAFETY: `SetLen(old + 4)` above ensures `s` has length `old + 4`; little-endian host assumed for BSON wire order.
-		unsafe {
-			mem.WriteUnaligned[U32]((s.AsPtr() + old) as *U32, v)
-		}
-	}
+	buf.Push((v & 0xFFu32) as U8)
+	buf.Push(((v >> 8u32) & 0xFFu32) as U8)
+	buf.Push(((v >> 16u32) & 0xFFu32) as U8)
+	buf.Push(((v >> 24u32) & 0xFFu32) as U8)
 }
 
 @Inline
 fun PushU64LE(buf: List[U8], v: U64) {
-	let old = buf.Len()
-	buf.Reserve(8)
-	// SAFETY: Reserve(8) guarantees capacity >= old + 8; all 8 bytes are overwritten immediately.
-	unsafe {
-		buf.SetLen(old + 8)
-	}
-	let s = buf.AsSlice()
-	fixed (s) {
-		// SAFETY: `SetLen(old + 8)` above ensures `s` has length `old + 8`; little-endian host assumed for BSON wire order.
-		unsafe {
-			mem.WriteUnaligned[U64]((s.AsPtr() + old) as *U64, v)
-		}
-	}
+	buf.Push((v & 0xFFu64) as U8)
+	buf.Push(((v >> 8u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 16u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 24u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 32u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 40u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 48u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 56u64) & 0xFFu64) as U8)
 }
 
 @Inline
@@ -92,13 +75,10 @@ fun PatchU32LE(buf: List[U8], at: I64, v: U32) {
 	if at < 0 || buf.Len() - at < 4 {
 		panic "bson: PatchU32LE out of bounds"
 	}
-	// SAFETY: overflow-safe subtraction check above guarantees 4 writable bytes at `at`.
-	let s = buf.AsSlice()
-	fixed (s) {
-		unsafe {
-			mem.WriteUnaligned[U32]((s.AsPtr() + at) as *U32, v)
-		}
-	}
+	buf[at] = (v & 0xFFu32) as U8
+	buf[at + 1] = ((v >> 8u32) & 0xFFu32) as U8
+	buf[at + 2] = ((v >> 16u32) & 0xFFu32) as U8
+	buf[at + 3] = ((v >> 24u32) & 0xFFu32) as U8
 }
 
 pub fun Read32(input: String, at: I64) -> I64 ! String {
@@ -106,12 +86,9 @@ pub fun Read32(input: String, at: I64) -> I64 ! String {
 	if at < 0 || raw.Len() - at < 4 {
 		return .Err("bson: truncated int32")
 	}
-	// SAFETY: overflow-safe subtraction check above guarantees 4 readable bytes at `at`.
-	fixed (raw) {
-		unsafe {
-			.Ok(mem.ReadUnaligned[U32]((raw.AsPtr() + at) as *U32) as I32 as I64)
-		}
-	}
+	let v = (raw[at] as U32) | ((raw[at + 1] as U32) << 8u32) | ((raw[at + 2] as U32) << 16u32) |
+		((raw[at + 3] as U32) << 24u32)
+	.Ok(v as I32 as I64)
 }
 
 /// Scans `raw[start..end]` for the first NUL byte (`0x00`), returning `(nulIndex, allAsciiBeforeNul)`.
@@ -122,34 +99,46 @@ fun ScanCStringAscii(raw: Slice[U8], start: I64, end: I64) -> struct(I64, Bool) 
 	}
 	var allAscii = true
 	var i = start
+	// Zero-pin fast path for short keys (< 32 bytes) avoids GC pinning overhead.
+	if end - start < 32 {
+		for i < end {
+			let b = raw[i]
+			if b == 0u8 {
+				return .(i, allAscii)
+			}
+			if (b & 0x80u8) != 0u8 {
+				allAscii = false
+			}
+			i += 1
+		}
+		return .(-1, allAscii)
+	}
 	// SAFETY: `0 <= start <= i <= end <= raw.Len()`; SIMD loads check `end - i >= 16`.
 	fixed (raw) {
 		unsafe {
 			let p = raw.AsPtr()
-			if end - i >= 16 {
-				let zeroVec = simd.U8x16.Zero()
-				let hiVec = simd.U8x16.Splat(0x80u8)
-				for end - i >= 16 {
-					let v = simd.U8x16.Load(p + i)
-					let nulMask = v.EqMask(zeroVec)
-					if nulMask != 0u32 {
-						let off = bits.TrailingZeros32(nulMask)
-						let stop = i + off
-						var k = i
-						for k < stop {
-							if (*(p + k) & 0x80u8) != 0u8 {
-								allAscii = false
-								break
-							}
-							k += 1
+			let zeroVec = simd.U8x16.Zero()
+			let hiVec = simd.U8x16.Splat(0x80u8)
+			for end - i >= 16 {
+				let v = simd.U8x16.Load(p + i)
+				let nulMask = v.EqMask(zeroVec)
+				if nulMask != 0u32 {
+					let off = bits.TrailingZeros32(nulMask)
+					let stop = i + off
+					var k = i
+					for k < stop {
+						if (*(p + k) & 0x80u8) != 0u8 {
+							allAscii = false
+							break
 						}
-						return .(stop, allAscii)
+						k += 1
 					}
-					if allAscii && (v & hiVec).EqMask(zeroVec) != 0xFFFFu32 {
-						allAscii = false
-					}
-					i += 16
+					return .(stop, allAscii)
 				}
+				if allAscii && (v & hiVec).EqMask(zeroVec) != 0xFFFFu32 {
+					allAscii = false
+				}
+				i += 16
 			}
 			for i < end {
 				let b = *(p + i)
@@ -172,20 +161,28 @@ fun IsAsciiRange(raw: Slice[U8], start: I64, end: I64) -> Bool {
 		return false
 	}
 	var i = start
+	// Zero-pin fast path for short strings (< 32 bytes) avoids GC pinning overhead.
+	if end - start < 32 {
+		for i < end {
+			if (raw[i] & 0x80u8) != 0u8 {
+				return false
+			}
+			i += 1
+		}
+		return true
+	}
 	// SAFETY: `0 <= start <= i <= end <= raw.Len()`; SIMD loads check `end - i >= 16`.
 	fixed (raw) {
 		unsafe {
 			let p = raw.AsPtr()
-			if end - i >= 16 {
-				let zeroVec = simd.U8x16.Zero()
-				let hiVec = simd.U8x16.Splat(0x80u8)
-				for end - i >= 16 {
-					let v = simd.U8x16.Load(p + i)
-					if (v & hiVec).EqMask(zeroVec) != 0xFFFFu32 {
-						return false
-					}
-					i += 16
+			let zeroVec = simd.U8x16.Zero()
+			let hiVec = simd.U8x16.Splat(0x80u8)
+			for end - i >= 16 {
+				let v = simd.U8x16.Load(p + i)
+				if (v & hiVec).EqMask(zeroVec) != 0xFFFFu32 {
+					return false
 				}
+				i += 16
 			}
 			for i < end {
 				if (*(p + i) & 0x80u8) != 0u8 {

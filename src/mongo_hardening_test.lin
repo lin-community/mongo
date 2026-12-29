@@ -154,3 +154,51 @@ fun TestConcurrentBsonAndWireCodecRaceStress(t: ^testing.Test) {
 		wi += 1
 	}
 }
+
+@Test
+fun TestZeroAllocBsonEncodeIntoDecodeBytesAndOpMsgIntoParity(t: ^testing.Test) {
+	let doc = MakeBenchArray64Doc()
+	let legacyStr = t.AssertOk(bson.Encode(doc))
+	let buf = List[U8].WithCapacity(2048)
+	t.AssertOk(bson.EncodeInto(doc, bson.Limits{}, buf))
+	t.Equal(String.FromBytes(buf.AsSlice()), legacyStr)
+
+	// DecodeBytesWith parity against Decode
+	let dec = t.AssertOk(bson.DecodeBytesWith(buf.AsSlice(), bson.Limits{}))
+	t.Equal(dec.fields.Len(), 2)
+	t.Equal(dec.Text("collection") ?? "", "events")
+	match dec.Items("batch") {
+		.Some(xs) => t.Equal(xs.Len(), 64)
+		.None => t.Assert(false, "expected 64-element batch array")
+	}
+
+	// Non-canonical array index rejected fail-closed in fast path
+	let badArr: List[U8] = [
+		16u8, 0u8, 0u8, 0u8, 4u8, b'a', 0u8, 9u8, 0u8, 0u8, 0u8, 16u8, b'1', 0u8, 7u8, 0u8, 0u8,
+		0u8, 0u8, 0u8,
+	]
+	// Outer doc: 4 + (1 + 2 + 12) + 1 = 20; inner array: 4 + (1 + 2 + 4) + 1 = 12
+	badArr[0] = 20u8
+	badArr[7] = 12u8
+	_ = t.AssertErr(bson.DecodeBytesWith(badArr.AsSlice(), bson.Limits{}))
+	_ = t.AssertOk(bson.DecodeBytesWith(badArr.AsSlice(), bson.Limits{ allowNonCanonicalArrayKeys: true }))
+
+	// EncodeOpMsgPacketInto parity against Packet + limit enforcement
+	let cmd = bson.D().Str("ping", "1").Str("$db", "admin")
+	let legacyPkt = t.AssertOk(Packet(cmd, 77, 65536, ""))
+	let pktBuf = List[U8].WithCapacity(128)
+	let emptySeq: List[U8] = []
+	t.AssertOk(EncodeOpMsgPacketInto(pktBuf, cmd, 77, 65536, emptySeq.AsSlice()))
+	t.Equal(String.FromBytes(pktBuf.AsSlice()), legacyPkt)
+	_ = t.AssertErr(EncodeOpMsgPacketInto(pktBuf, doc, 77, 64, emptySeq.AsSlice()))
+
+	// ScanFieldsInto parity + adversarial checks
+	let nestedWire = t.AssertOk(bson.Encode(MakeBenchNestedDoc()))
+	let spans = List[bson.FieldSpan].WithCapacity(16)
+	t.AssertOk(bson.ScanFieldsInto(nestedWire.Bytes(), bson.Limits{}, spans))
+	t.Equal(spans.Len(), 9)
+	t.Equal(String.FromBytes(nestedWire.Bytes()[spans[0].keyStart..spans[0].keyStart + spans[0].keyLen]), "id")
+	t.Equal(spans[0].tag, 2u8)
+	// Truncated or bad-terminator document rejected by ScanFieldsInto
+	_ = t.AssertErr(bson.ScanFieldsInto(nestedWire.Bytes()[0..nestedWire.Len() - 1], bson.Limits{}, spans))
+}

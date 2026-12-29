@@ -118,12 +118,15 @@ fun PushAsciiIndexCString(buf: List[U8], idx: I64) {
 struct Encoder {
 	limits: Limits
 	buf: List[U8]
+	baseLen: I64 = 0
 	count: I64 = 0
 }
 
 def Encoder {
+	@Inline
 	fun CheckGrowth(self, extra: I64) -> Unit ! String {
-		if extra < 0 || extra > self.limits.bytes - self.buf.Len() {
+		let written = self.buf.Len() - self.baseLen
+		if extra < 0 || extra > self.limits.bytes - written {
 			return .Err("bson: byte limit")
 		}
 		.Ok(.())
@@ -131,15 +134,36 @@ def Encoder {
 
 	fun CString(var self, s: String) -> Unit ! String {
 		let raw = s.Bytes()
-		let scan = ScanCStringAscii(raw, 0, raw.Len())
-		if scan.0 >= 0 {
-			return .Err("bson: invalid cstring")
+		let n = raw.Len()
+		if n < 32 {
+			var allAscii = true
+			var i: I64 = 0
+			for i < n {
+				let b = raw[i]
+				if b == 0u8 {
+					return .Err("bson: invalid cstring")
+				}
+				if (b & 0x80u8) != 0u8 {
+					allAscii = false
+				}
+				i += 1
+			}
+			if !allAscii && !s.IsValidUtf8() {
+				return .Err("bson: invalid cstring")
+			}
+		} else {
+			let scan = ScanCStringAscii(raw, 0, n)
+			if scan.0 >= 0 {
+				return .Err("bson: invalid cstring")
+			}
+			if !scan.1 && !s.IsValidUtf8() {
+				return .Err("bson: invalid cstring")
+			}
 		}
-		if !scan.1 && !s.IsValidUtf8() {
-			return .Err("bson: invalid cstring")
+		if n + 1 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+			return .Err("bson: byte limit")
 		}
-		try self.CheckGrowth(raw.Len() + 1)
-		if raw.Len() > 0 {
+		if n > 0 {
 			self.buf.AppendSlice(raw)
 		}
 		self.buf.Push(0u8)
@@ -148,12 +172,28 @@ def Encoder {
 
 	fun Text(var self, s: String) -> Unit ! String {
 		let raw = s.Bytes()
-		if !IsAsciiRange(raw, 0, raw.Len()) && !s.IsValidUtf8() {
+		let n = raw.Len()
+		if n < 32 {
+			var allAscii = true
+			var i: I64 = 0
+			for i < n {
+				if (raw[i] & 0x80u8) != 0u8 {
+					allAscii = false
+					break
+				}
+				i += 1
+			}
+			if !allAscii && !s.IsValidUtf8() {
+				return .Err("bson: invalid UTF-8")
+			}
+		} else if !IsAsciiRange(raw, 0, n) && !s.IsValidUtf8() {
 			return .Err("bson: invalid UTF-8")
 		}
-		try self.CheckGrowth(raw.Len() + 5)
-		PushU32LE(self.buf, (raw.Len() + 1) as U32)
-		if raw.Len() > 0 {
+		if n + 5 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+			return .Err("bson: byte limit")
+		}
+		PushU32LE(self.buf, (n + 1) as U32)
+		if n > 0 {
 			self.buf.AppendSlice(raw)
 		}
 		self.buf.Push(0u8)
@@ -161,7 +201,9 @@ def Encoder {
 	}
 
 	fun Begin(var self) -> I64 ! String {
-		try self.CheckGrowth(5)
+		if 5 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+			return .Err("bson: byte limit")
+		}
 		let start = self.buf.Len()
 		PushU32LE(self.buf, 0u32)
 		.Ok(start)
@@ -169,7 +211,7 @@ def Encoder {
 
 	fun End(var self, start: I64) -> Unit ! String {
 		let docLen = self.buf.Len() - start
-		if self.buf.Len() > self.limits.bytes {
+		if self.buf.Len() - self.baseLen > self.limits.bytes {
 			return .Err("bson: byte limit")
 		}
 		PatchU32LE(self.buf, start, docLen as U32)
@@ -180,57 +222,88 @@ def Encoder {
 		if depth > self.limits.depth {
 			return .Err("bson: depth limit")
 		}
-		let start = try self.Begin()
+		if 5 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+			return .Err("bson: byte limit")
+		}
+		let start = self.buf.Len()
+		PushU32LE(self.buf, 0u32)
 		let n = doc.fields.Len()
-		if n <= 8 {
-			for i in 0..n {
+		if n <= 24 {
+			var i: I64 = 0
+			for i < n {
 				let item = doc.fields[i]
-				for j in 0..i {
+				var j: I64 = 0
+				for j < i {
 					if doc.fields[j].name == item.name {
 						return .Err("bson: duplicate key")
 					}
+					j += 1
 				}
 				try self.Element(item.name, item.value, depth)
+				i += 1
 			}
 		} else {
 			let seen = Set[String].New()
-			for i in 0..n {
+			var i: I64 = 0
+			for i < n {
 				let item = doc.fields[i]
 				if seen.Has(item.name) {
 					return .Err("bson: duplicate key")
 				}
 				seen.Add(item.name)
 				try self.Element(item.name, item.value, depth)
+				i += 1
 			}
 		}
-		try self.CheckGrowth(1)
+		if 1 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+			return .Err("bson: byte limit")
+		}
 		self.buf.Push(0u8)
-		self.End(start)
+		let docLen = self.buf.Len() - start
+		PatchU32LE(self.buf, start, docLen as U32)
+		.Ok(.())
 	}
 
 	fun ArrayBody(var self, values: List[Value], depth: I64) -> Unit ! String {
 		if depth > self.limits.depth {
 			return .Err("bson: depth limit")
 		}
-		let start = try self.Begin()
+		if 5 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+			return .Err("bson: byte limit")
+		}
+		let start = self.buf.Len()
+		PushU32LE(self.buf, 0u32)
 		let n = values.Len()
-		for i in 0..n {
+		if n > 0 {
+			let hint = n * 8
+			let maxRoom = self.limits.bytes - (self.buf.Len() - self.baseLen)
+			self.buf.Reserve(if hint < maxRoom { hint } else { maxRoom })
+		}
+		var i: I64 = 0
+		for i < n {
 			let v = values[i]
 			self.count += 1
 			if self.count > self.limits.items {
 				return .Err("bson: item limit")
 			}
-			try self.CheckGrowth(2)
+			if 2 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+				return .Err("bson: byte limit")
+			}
 			self.buf.Push(Tag(v))
 			PushAsciiIndexCString(self.buf, i)
-			if self.buf.Len() > self.limits.bytes {
+			if self.buf.Len() - self.baseLen > self.limits.bytes {
 				return .Err("bson: byte limit")
 			}
 			try self.ElementPayload(v, depth)
+			i += 1
 		}
-		try self.CheckGrowth(1)
+		if 1 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+			return .Err("bson: byte limit")
+		}
 		self.buf.Push(0u8)
-		self.End(start)
+		let docLen = self.buf.Len() - start
+		PatchU32LE(self.buf, start, docLen as U32)
+		.Ok(.())
 	}
 
 	fun Element(var self, key: String, v: Value, depth: I64) -> Unit ! String {
@@ -238,7 +311,9 @@ def Encoder {
 		if self.count > self.limits.items {
 			return .Err("bson: item limit")
 		}
-		try self.CheckGrowth(1)
+		if 1 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+			return .Err("bson: byte limit")
+		}
 		self.buf.Push(Tag(v))
 		try self.CString(key)
 		self.ElementPayload(v, depth)
@@ -247,7 +322,9 @@ def Encoder {
 	fun ElementPayload(var self, v: Value, depth: I64) -> Unit ! String {
 		match v {
 			.Double(x) => {
-				try self.CheckGrowth(8)
+				if 8 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+					return .Err("bson: byte limit")
+				}
 				PushU64LE(self.buf, Bits(x) as U64)
 			}
 			.Text(s) => try self.Text(s)
@@ -256,7 +333,9 @@ def Encoder {
 			.Binary(kind, data) => {
 				let extra = if kind == 2u8 { 4 } else { 0 }
 				let raw = data.Bytes()
-				try self.CheckGrowth(5 + extra + raw.Len())
+				if 5 + extra + raw.Len() > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+					return .Err("bson: byte limit")
+				}
 				PushU32LE(self.buf, (raw.Len() + extra) as U32)
 				self.buf.Push(kind)
 				if kind == 2u8 {
@@ -270,15 +349,21 @@ def Encoder {
 				if raw.Len() != 12 {
 					return .Err("bson: invalid object id")
 				}
-				try self.CheckGrowth(12)
+				if 12 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+					return .Err("bson: byte limit")
+				}
 				self.buf.AppendSlice(raw.Bytes())
 			}
 			.Boolean(b) => {
-				try self.CheckGrowth(1)
+				if 1 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+					return .Err("bson: byte limit")
+				}
 				self.buf.Push(if b { 1u8 } else { 0u8 })
 			}
 			.DateTime(n) => {
-				try self.CheckGrowth(8)
+				if 8 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+					return .Err("bson: byte limit")
+				}
 				PushU64LE(self.buf, n as U64)
 			}
 			.Regex(pattern, flags) => {
@@ -290,7 +375,9 @@ def Encoder {
 					return .Err("bson: invalid pointer")
 				}
 				try self.Text(name)
-				try self.CheckGrowth(12)
+				if 12 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+					return .Err("bson: byte limit")
+				}
 				self.buf.AppendSlice(raw.Bytes())
 			}
 			.JavaScript(code) => try self.Text(code)
@@ -302,49 +389,72 @@ def Encoder {
 				try self.End(start)
 			}
 			.Int32(n) => {
-				try self.CheckGrowth(4)
+				if 4 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+					return .Err("bson: byte limit")
+				}
 				PushU32LE(self.buf, n as U32)
 			}
 			.Timestamp(seconds, increment) => {
-				try self.CheckGrowth(8)
+				if 8 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+					return .Err("bson: byte limit")
+				}
 				PushU32LE(self.buf, increment)
 				PushU32LE(self.buf, seconds)
 			}
 			.Int64(n) => {
-				try self.CheckGrowth(8)
+				if 8 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+					return .Err("bson: byte limit")
+				}
 				PushU64LE(self.buf, n as U64)
 			}
 			.Decimal128(raw) => {
 				if raw.Len() != 16 {
 					return .Err("bson: invalid decimal128")
 				}
-				try self.CheckGrowth(16)
+				if 16 > self.limits.bytes - (self.buf.Len() - self.baseLen) {
+					return .Err("bson: byte limit")
+				}
 				self.buf.AppendSlice(raw.Bytes())
 			}
 			.MinKey | .MaxKey | .Null | .Undefined => {}
 		}
-		if self.buf.Len() > self.limits.bytes {
-			return .Err("bson: byte limit")
-		}
 		.Ok(.())
 	}
+}
+
+/// Appends the BSON encoding of `doc` directly into `dst`, enforcing `limits` on the appended bytes.
+pub fun EncodeAppend(doc: Document, limits: Limits, dst: List[U8]) -> Unit ! String {
+	if !limits.Valid() {
+		return .Err("bson: invalid limits")
+	}
+	let baseLen = dst.Len()
+	var enc = Encoder{ limits: limits; buf: dst; baseLen: baseLen }
+	try enc.Object(doc, 1)
+	if enc.buf.Len() - baseLen > limits.bytes {
+		return .Err("bson: byte limit")
+	}
+	.Ok(.())
+}
+
+/// Zero-allocation BSON encoder clearing reusable `dst` and writing `doc` directly into `dst`.
+pub fun EncodeInto(doc: Document, limits: Limits, dst: List[U8]) -> Unit ! String {
+	dst.Clear()
+	EncodeAppend(doc, limits, dst)
 }
 
 pub fun EncodeWith(doc: Document, limits: Limits) -> String ! String {
 	if !limits.Valid() {
 		return .Err("bson: invalid limits")
 	}
-	let initCap = if limits.bytes < 128 {
+	let est = 64 + doc.fields.Len() * 24
+	let initCap = if limits.bytes < est {
 		limits.bytes
 	} else {
-		128
+		est
 	}
-	var enc = Encoder{ limits: limits; buf: List[U8].WithCapacity(initCap) }
-	try enc.Object(doc, 1)
-	if enc.buf.Len() > limits.bytes {
-		return .Err("bson: byte limit")
-	}
-	.Ok(String.FromBytes(enc.buf.AsSlice()))
+	let buf = List[U8].WithCapacity(initCap)
+	try EncodeAppend(doc, limits, buf)
+	.Ok(String.FromBytes(buf.AsSlice()))
 }
 
 pub fun Encode(doc: Document) -> String ! String {

@@ -39,25 +39,68 @@ fun AppendU32LE(buf: List[U8], v: U32) {
 	buf.Push(((v >> 24u32) & 0xFFu32) as U8)
 }
 
-fun Packet(body: bson.Document, id: I64, maxBytes: I64, sequences: String) -> String ! Error {
-	let data = try EncodeDocument(body, maxBytes)
-	if sequences.Len() > 48000000 || data.Len() > 48000000 - 21 - sequences.Len() {
+/// Encodes an uncompressed MongoDB `OP_MSG` packet (21-byte header + BSON body + optional sequences)
+/// directly into cleared reusable buffer `out` in a single pass with zero intermediate copies.
+pub fun EncodeOpMsgPacketInto(
+	out: List[U8],
+	body: bson.Document,
+	id: I64,
+	maxBytes: I64,
+	sequences: Slice[U8],
+) -> Unit ! Error {
+	if sequences.Len() > 48000000 {
 		return .Err(Failure(.Invalid, "mongo: OP_MSG packet exceeds 48MB wire limit"))
 	}
-	let totalLen = 21 + data.Len() + sequences.Len()
-	let buf = List[U8].WithCapacity(totalLen)
-	AppendU32LE(buf, totalLen as U32)
-	AppendU32LE(buf, id as U32)
-	AppendU32LE(buf, 0u32)
-	AppendU32LE(buf, OP_MSG as U32)
-	AppendU32LE(buf, 0u32)
-	buf.Push(0u8)
-	if data.Len() > 0 {
-		buf.AppendSlice(data.Bytes())
+	out.Clear()
+	let idU32 = id as U32
+	let opU32 = OP_MSG as U32
+	let hdr: Array[U8, 21] = [
+		0u8,
+		0u8,
+		0u8,
+		0u8,
+		(idU32 & 0xFFu32) as U8,
+		((idU32 >> 8u32) & 0xFFu32) as U8,
+		((idU32 >> 16u32) & 0xFFu32) as U8,
+		((idU32 >> 24u32) & 0xFFu32) as U8,
+		0u8,
+		0u8,
+		0u8,
+		0u8,
+		(opU32 & 0xFFu32) as U8,
+		((opU32 >> 8u32) & 0xFFu32) as U8,
+		((opU32 >> 16u32) & 0xFFu32) as U8,
+		((opU32 >> 24u32) & 0xFFu32) as U8,
+		0u8,
+		0u8,
+		0u8,
+		0u8,
+		0u8,
+	]
+	out.Reserve(21 + 64 + body.fields.Len() * 24 + sequences.Len())
+	out.AppendSlice(hdr.AsSlice())
+	match bson.EncodeAppend(body, bson.Limits{ bytes: maxBytes }, out) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(Failure(.Invalid, e))
+	}
+	let dataLen = out.Len() - 21
+	if dataLen > 48000000 - 21 - sequences.Len() {
+		return .Err(Failure(.Invalid, "mongo: OP_MSG packet exceeds 48MB wire limit"))
 	}
 	if sequences.Len() > 0 {
-		buf.AppendSlice(sequences.Bytes())
+		out.AppendSlice(sequences)
 	}
+	let totalLen = out.Len() as U32
+	out[0] = (totalLen & 0xFFu32) as U8
+	out[1] = ((totalLen >> 8u32) & 0xFFu32) as U8
+	out[2] = ((totalLen >> 16u32) & 0xFFu32) as U8
+	out[3] = ((totalLen >> 24u32) & 0xFFu32) as U8
+	.Ok(.())
+}
+
+fun Packet(body: bson.Document, id: I64, maxBytes: I64, sequences: String) -> String ! Error {
+	let buf = List[U8].WithCapacity(21 + 64 + body.fields.Len() * 24 + sequences.Len())
+	try EncodeOpMsgPacketInto(buf, body, id, maxBytes, sequences.Bytes())
 	.Ok(String.FromBytes(buf.AsSlice()))
 }
 

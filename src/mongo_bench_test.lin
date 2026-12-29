@@ -142,6 +142,53 @@ fun BenchOpMsgPacketEncode(b: ^testing.Bench) {
 }
 
 @Bench
+fun BenchOpMsgPacketEncodeInto(b: ^testing.Bench) {
+	let doc = MakeBenchNestedDoc().Str("$db", "benchdb")
+	let probe = Packet(doc, 42, 16777216, "") ?? ""
+	let out = List[U8].WithCapacity(probe.Len() + 64)
+	let emptySeq: List[U8] = []
+	let seqSl = emptySeq.AsSlice()
+	b.SetBytes(probe.Len())
+	b.Iter { =>
+		match EncodeOpMsgPacketInto(out, doc, 42, 16777216, seqSl) {
+			.Ok(_) => b.Keep(out.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchBsonEncodeIntoArray64(b: ^testing.Bench) {
+	let doc = MakeBenchArray64Doc()
+	let wire = bson.Encode(doc) ?? ""
+	let out = List[U8].WithCapacity(wire.Len() + 64)
+	let lim = bson.Limits{}
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		match bson.EncodeInto(doc, lim, out) {
+			.Ok(_) => b.Keep(out.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchBsonScanNestedDocSpans(b: ^testing.Bench) {
+	let doc = MakeBenchNestedDoc()
+	let wire = bson.Encode(doc) ?? ""
+	let raw = wire.Bytes()
+	let spans = List[bson.FieldSpan].WithCapacity(16)
+	let lim = bson.Limits{}
+	b.SetBytes(raw.Len())
+	b.Iter { =>
+		match bson.ScanFieldsInto(raw, lim, spans) {
+			.Ok(_) => b.Keep(spans.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
 fun BenchOpMsgCheckHeader(b: ^testing.Bench) {
 	let head = bson.Little32(256 as I32) + bson.Little32(7 as I32) + bson.Little32(42 as I32) +
 		bson.Little32(2013 as I32) + bson.Little32(0 as I32) + "\0"

@@ -36,19 +36,31 @@ fun MatchesCanonicalIndex(raw: Slice[U8], start: I64, end: I64, idx: I64) -> Boo
 struct Decoder {
 	data: String
 	raw: Slice[U8]
+	useRawSlice: Bool = false
 	limits: Limits
 	at: I64 = 0
 	count: I64 = 0
 }
 
 def Decoder {
+	@Inline
+	fun SliceStr(self, start: I64, end: I64) -> String {
+		if start >= end {
+			return ""
+		}
+		if self.useRawSlice {
+			return String.FromBytes(self.raw[start..end])
+		}
+		self.data.Slice(start, end)
+	}
+
 	fun Take(var self, size: I64, end: I64) -> String ! String {
 		if size < 0 || self.at > end - size {
 			return .Err("bson: truncated value")
 		}
 		let start = self.at
 		self.at += size
-		.Ok(self.data.Slice(start, self.at))
+		.Ok(self.SliceStr(start, self.at))
 	}
 
 	fun Byte(var self, end: I64) -> U8 ! String {
@@ -85,7 +97,7 @@ def Decoder {
 		if nulPos < 0 {
 			return .Err("bson: unterminated cstring")
 		}
-		let text = self.data.Slice(start, nulPos)
+		let text = self.SliceStr(start, nulPos)
 		self.at = nulPos + 1
 		if !scan.1 && !text.IsValidUtf8() {
 			return .Err("bson: invalid UTF-8")
@@ -108,7 +120,7 @@ def Decoder {
 			return .Err("bson: invalid string")
 		}
 		self.at = strEnd + 1
-		let text = self.data.Slice(start, strEnd)
+		let text = self.SliceStr(start, strEnd)
 		if !IsAsciiRange(self.raw, start, strEnd) && !text.IsValidUtf8() {
 			return .Err("bson: invalid string")
 		}
@@ -128,15 +140,25 @@ def Decoder {
 		if depth > self.limits.depth {
 			return .Err("bson: depth limit")
 		}
-		let stop = try self.Boundary(end, 5) - 1
-		let result = D()
+		let start = self.at
+		if end - start < 5 {
+			return .Err("bson: invalid document size")
+		}
+		let docLen = ReadU32LEAt(self.raw, start) as I32 as I64
+		if docLen < 5 || docLen > end - start {
+			return .Err("bson: invalid document size")
+		}
+		self.at = start + 4
+		let stop = start + docLen - 1
+		let result = Document{ fields: List[Field].WithCapacity(4) }
 		var seen: ?Set[String] = .None
 		for self.at < stop {
 			self.count += 1
 			if self.count > self.limits.items {
 				return .Err("bson: item limit")
 			}
-			let tag = try self.Byte(stop)
+			let tag = self.raw[self.at]
+			self.at += 1
 			let name = try self.CString(stop)
 			match seen {
 				.Some(s) => {
@@ -147,15 +169,19 @@ def Decoder {
 				}
 				.None => {
 					let existing = result.fields.Len()
-					for i in 0..existing {
+					var i: I64 = 0
+					for i < existing {
 						if result.fields[i].name == name {
 							return .Err("bson: duplicate key")
 						}
+						i += 1
 					}
-					if existing >= 8 {
+					if existing >= 24 {
 						let s = Set[String].New()
-						for i in 0..existing {
-							s.Add(result.fields[i].name)
+						var j: I64 = 0
+						for j < existing {
+							s.Add(result.fields[j].name)
+							j += 1
 						}
 						s.Add(name)
 						seen = .Some(s)
@@ -163,11 +189,12 @@ def Decoder {
 				}
 			}
 			let item = try self.Payload(tag, depth, stop)
-			_ = result.Add(name, item)
+			result.fields.Push(Field{ name: name; value: item })
 		}
-		if self.at != stop || try self.Byte(end) != 0u8 {
+		if self.at != stop || self.raw[stop] != 0u8 {
 			return .Err("bson: missing document terminator")
 		}
+		self.at = stop + 1
 		.Ok(result)
 	}
 
@@ -176,27 +203,54 @@ def Decoder {
 			return .Err("bson: depth limit")
 		}
 		let stop = try self.Boundary(end, 5) - 1
-		let values: List[Value] = []
+		let remHint = (stop - self.at) / 10
+		let values: List[Value] = List[Value].WithCapacity(if remHint > 4 { remHint } else { 4 })
 		var idx: I64 = 0
 		for self.at < stop {
 			self.count += 1
 			if self.count > self.limits.items {
 				return .Err("bson: item limit")
 			}
-			let tag = try self.Byte(stop)
-			let keyStart = self.at
-			let scan = ScanCStringAscii(self.raw, keyStart, stop)
-			let nulPos = scan.0
-			if nulPos < 0 {
-				return .Err("bson: unterminated cstring")
-			}
-			self.at = nulPos + 1
+			let tag = self.raw[self.at]
+			self.at += 1
 			if !self.limits.allowNonCanonicalArrayKeys {
-				if !MatchesCanonicalIndex(self.raw, keyStart, nulPos, idx) {
-					return .Err("bson: invalid array index")
+				if idx < 10 {
+					if stop - self.at < 2 || self.raw[self.at] != (b'0' as I64 + idx) as U8 ||
+							self.raw[self.at + 1] != 0u8 {
+						return .Err("bson: invalid array index")
+					}
+					self.at += 2
+				} else if idx < 100 {
+					if stop - self.at < 3 ||
+							self.raw[self.at] != (b'0' as I64 + idx / 10) as U8 ||
+							self.raw[self.at + 1] != (b'0' as I64 + idx % 10) as U8 ||
+							self.raw[self.at + 2] != 0u8 {
+						return .Err("bson: invalid array index")
+					}
+					self.at += 3
+				} else {
+					let keyStart = self.at
+					let scan = ScanCStringAscii(self.raw, keyStart, stop)
+					let nulPos = scan.0
+					if nulPos < 0 {
+						return .Err("bson: unterminated cstring")
+					}
+					self.at = nulPos + 1
+					if !MatchesCanonicalIndex(self.raw, keyStart, nulPos, idx) {
+						return .Err("bson: invalid array index")
+					}
 				}
-			} else if !scan.1 && !self.data.Slice(keyStart, nulPos).IsValidUtf8() {
-				return .Err("bson: invalid UTF-8")
+			} else {
+				let keyStart = self.at
+				let scan = ScanCStringAscii(self.raw, keyStart, stop)
+				let nulPos = scan.0
+				if nulPos < 0 {
+					return .Err("bson: unterminated cstring")
+				}
+				self.at = nulPos + 1
+				if !scan.1 && !self.SliceStr(keyStart, nulPos).IsValidUtf8() {
+					return .Err("bson: invalid UTF-8")
+				}
 			}
 			let item = try self.Payload(tag, depth, stop)
 			values.Push(item)
@@ -269,6 +323,162 @@ def Decoder {
 			_ => .Err("bson: unsupported tag")
 		}
 	}
+}
+
+/// Zero-copy span descriptor for a top-level BSON element inside a raw BSON document slice.
+///
+/// `keyStart..keyStart + keyLen` spans the UTF-8 field name (excluding NUL);
+/// `valStart..valStart + valLen` spans the raw BSON value bytes inside `raw`.
+pub struct FieldSpan {
+	pub tag: U8
+	pub keyStart: I64
+	pub keyLen: I64
+	pub valStart: I64
+	pub valLen: I64
+}
+
+/// Zero-allocation BSON top-level field scanner writing `FieldSpan` entries into cleared reusable `dst`.
+/// Validates document length, trailing NUL terminator, field-name NUL boundaries, value bounds, and item limits.
+pub fun ScanFieldsInto(raw: Slice[U8], limits: Limits, dst: List[FieldSpan]) -> Unit ! String {
+	dst.Clear()
+	if !limits.Valid() || raw.Len() > limits.bytes {
+		return .Err("bson: byte limit")
+	}
+	if raw.Len() < 5 {
+		return .Err("bson: invalid document size")
+	}
+	let docLen = ReadU32LEAt(raw, 0) as I32 as I64
+	if docLen < 5 || docLen != raw.Len() {
+		return .Err("bson: invalid document size")
+	}
+	let stop = docLen - 1
+	if raw[stop] != 0u8 {
+		return .Err("bson: missing document terminator")
+	}
+	var at: I64 = 4
+	var count: I64 = 0
+	for at < stop {
+		count += 1
+		if count > limits.items {
+			return .Err("bson: item limit")
+		}
+		let tag = raw[at]
+		at += 1
+		let keyStart = at
+		let scan = ScanCStringAscii(raw, keyStart, stop)
+		let nulPos = scan.0
+		if nulPos < 0 {
+			return .Err("bson: unterminated cstring")
+		}
+		let keyLen = nulPos - keyStart
+		at = nulPos + 1
+		let valStart = at
+		var valLen: I64 = 0
+		if tag == 1u8 || tag == 9u8 || tag == 17u8 || tag == 18u8 {
+			valLen = 8
+		} else if tag == 16u8 {
+			valLen = 4
+		} else if tag == 8u8 {
+			valLen = 1
+			if valStart >= stop || raw[valStart] > 1u8 {
+				return .Err("bson: invalid boolean")
+			}
+		} else if tag == 6u8 || tag == 10u8 || tag == 127u8 || tag == 255u8 {
+			valLen = 0
+		} else if tag == 7u8 {
+			valLen = 12
+		} else if tag == 19u8 {
+			valLen = 16
+		} else if tag == 2u8 || tag == 13u8 || tag == 14u8 {
+			if stop - at < 4 {
+				return .Err("bson: truncated integer")
+			}
+			let slen = ReadU32LEAt(raw, at) as I32 as I64
+			if slen < 1 || slen > stop - (at + 4) {
+				return .Err("bson: invalid string size")
+			}
+			if raw[at + 4 + slen - 1] != 0u8 {
+				return .Err("bson: invalid string")
+			}
+			valLen = 4 + slen
+		} else if tag == 3u8 || tag == 4u8 || tag == 15u8 {
+			if stop - at < 4 {
+				return .Err("bson: truncated integer")
+			}
+			let subLen = ReadU32LEAt(raw, at) as I32 as I64
+			let minSub = if tag == 15u8 { 14 } else { 5 }
+			if subLen < minSub || subLen > stop - at {
+				return .Err("bson: invalid document size")
+			}
+			if tag != 15u8 && raw[at + subLen - 1] != 0u8 {
+				return .Err("bson: missing document terminator")
+			}
+			valLen = subLen
+		} else if tag == 5u8 {
+			if stop - at < 5 {
+				return .Err("bson: truncated binary")
+			}
+			let blen = ReadU32LEAt(raw, at) as I32 as I64
+			if blen < 0 || blen > stop - (at + 5) {
+				return .Err("bson: truncated binary")
+			}
+			valLen = 5 + blen
+		} else if tag == 11u8 {
+			let pScan = ScanCStringAscii(raw, at, stop)
+			if pScan.0 < 0 {
+				return .Err("bson: unterminated cstring")
+			}
+			let fScan = ScanCStringAscii(raw, pScan.0 + 1, stop)
+			if fScan.0 < 0 {
+				return .Err("bson: unterminated cstring")
+			}
+			valLen = fScan.0 + 1 - at
+		} else if tag == 12u8 {
+			if stop - at < 4 {
+				return .Err("bson: truncated integer")
+			}
+			let slen = ReadU32LEAt(raw, at) as I32 as I64
+			if slen < 1 || slen + 12 > stop - (at + 4) {
+				return .Err("bson: invalid pointer")
+			}
+			valLen = 4 + slen + 12
+		} else {
+			return .Err("bson: unsupported tag")
+		}
+		if valLen > stop - at {
+			return .Err("bson: truncated value")
+		}
+		at += valLen
+		dst.Push(FieldSpan{
+			tag: tag
+			keyStart: keyStart
+			keyLen: keyLen
+			valStart: valStart
+			valLen: valLen
+		})
+	}
+	if at != stop {
+		return .Err("bson: missing document terminator")
+	}
+	.Ok(.())
+}
+
+/// Decodes a BSON document directly from a raw byte slice `raw` without requiring a `String` copy.
+pub fun DecodeBytesWith(raw: Slice[U8], limits: Limits) -> Document ! String {
+	if !limits.Valid() || raw.Len() > limits.bytes {
+		return .Err("bson: byte limit")
+	}
+	var dec = Decoder{
+		data: ""
+		raw: raw
+		useRawSlice: true
+		limits: limits
+	}
+	let result = try dec.Object(1, raw.Len())
+	if dec.at != raw.Len() {
+		return .Err("bson: trailing data")
+	}
+	.Ok(result)
 }
 
 pub fun DecodeWith(frame: String, limits: Limits) -> Document ! String {
