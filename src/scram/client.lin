@@ -117,7 +117,7 @@ def First {
 		let salt = String.FromBytes(saltBytes[0..saltBytes.Len()])
 		let count = items[2].Slice(2, items[2].Len())
 		let rounds = I64.Parse(count) ?? 0
-		if rounds < 4096 || rounds > 100000 || I64ToString(rounds) != count {
+		if rounds < 4096 || rounds > 100000 || rounds.ToString() != count {
 			return .Err("scram: iteration count")
 		}
 		let salted = self.credentials.Salted(salt, rounds)

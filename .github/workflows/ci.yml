@@ -66,9 +66,16 @@ jobs:
       - name: Run tests
         run: lin test --no-cache -v .
 
+      - name: Run tests (--opt speed)
+        run: lin test --no-cache --opt speed -v .
+
       - name: Race tests (Linux)
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
+
+      - name: UBSan tests (Linux)
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan -v .
 
       - name: Pure-Lin boundary and safety scan (Linux)
         if: runner.os == 'Linux'
@@ -82,10 +89,13 @@ jobs:
           python3 - <<'PY'
           import pathlib, re, sys
           missing = []
+          oversized = []
           for p in sorted(pathlib.Path("src").rglob("*.lin")):
               if p.name.endswith("_test.lin") or p.name.endswith("_bench_test.lin"):
                   continue
               lines = p.read_text(encoding="utf-8").splitlines()
+              if len(lines) > 600:
+                  oversized.append(f"{p}: {len(lines)} lines")
               for i, line in enumerate(lines):
                   s = line.strip()
                   if s.startswith("//"):
@@ -94,6 +104,11 @@ jobs:
                       ctx = "\n".join(lines[max(0, i - 3):i + 1])
                       if "SAFETY:" not in ctx:
                           missing.append(f"{p}:{i + 1}: {s}")
+          if oversized:
+              print("ERROR: non-test file exceeds 600 lines:")
+              for o in oversized:
+                  print(" ", o)
+              sys.exit(1)
           if missing:
               print("ERROR: unsafe usage missing // SAFETY: comment:")
               for m in missing:

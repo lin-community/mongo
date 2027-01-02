@@ -1,0 +1,126 @@
+//! MongoDB replica set failover classification and automatic retry/re-discovery executor.
+
+import mongo.bson
+
+/// Returns `true` for MongoDB server error codes indicating primary step-down, shutdown, or failover.
+pub fun IsNotPrimaryOrRecoveringError(code: I64) -> Bool {
+	match code {
+		6 | 7 | 89 | 91 | 189 | 9001 | 10107 | 11600 | 11602 | 13435 | 13436 => true
+		_ => false
+	}
+}
+
+/// Returns `true` if `err` is eligible for automatic failover retry on a read operation.
+pub fun IsRetryableReadError(err: Error) -> Bool {
+	if err.retryable || err.transient {
+		return true
+	}
+	if err.kind == .Connect || err.kind == .Uncertain {
+		return true
+	}
+	IsNotPrimaryOrRecoveringError(err.code)
+}
+
+/// Returns `true` if `err` is eligible for automatic failover retry on a write operation.
+pub fun IsRetryableWriteError(err: Error) -> Bool {
+	if err.retryable || err.transient {
+		return true
+	}
+	if err.kind == .Connect {
+		return true
+	}
+	IsNotPrimaryOrRecoveringError(err.code)
+}
+
+/// Executes `op` against a selected server in `topology`, automatically probing peers and failing over
+/// to a newly elected primary (or secondary per `pref`) when retryable failover errors occur.
+pub fun ExecuteWithFailover[T](
+	var topology: Topology,
+	isWrite: Bool,
+	pref: ReadPreference,
+	maxAttempts: I64,
+	retryEnabled: Bool,
+	probe: (Endpoint) -> bson.Document ! Error,
+	op: (Endpoint) -> T ! Error,
+) -> T ! Error {
+	let limit = if !retryEnabled || maxAttempts < 1 {
+		1
+	} else {
+		maxAttempts
+	}
+	var attempt: I64 = 0
+	var lastErr = Failure(.Connect, "mongo: no topology attempts executed")
+
+	for attempt < limit {
+		let targetRes = if isWrite {
+			topology.SelectWriteServer()
+		} else {
+			topology.SelectReadServer(pref)
+		}
+		let target = match targetRes {
+			.Ok(ep) => ep
+			.Err(_) => {
+				// Refresh topology by probing all known servers.
+				let candidates = topology.Hosts()
+				var ci: I64 = 0
+				for ci < candidates.Len() {
+					let ep = candidates[ci]
+					match probe(ep) {
+						.Ok(doc) => {
+							_ = topology.ApplyHello(ep.Addr(), doc, 1)
+						}
+						.Err(pe) => {
+							topology.MarkServerFailure(ep.Addr(), pe)
+						}
+					}
+					ci += 1
+				}
+				let retrySel = if isWrite {
+					topology.SelectWriteServer()
+				} else {
+					topology.SelectReadServer(pref)
+				}
+				match retrySel {
+					.Ok(ep) => ep
+					.Err(selErr) => return .Err(selErr)
+				}
+			}
+		}
+
+		match op(target) {
+			.Ok(val) => return .Ok(val)
+			.Err(err) => {
+				lastErr = err
+				let retryable = if isWrite {
+					IsRetryableWriteError(err)
+				} else {
+					IsRetryableReadError(err)
+				}
+				if !retryEnabled || !retryable || attempt + 1 >= limit {
+					return .Err(err)
+				}
+				topology.MarkServerFailure(target.Addr(), err)
+				// Probe remaining peers to discover the new primary / healthy member.
+				let peers = topology.Hosts()
+				var pi: I64 = 0
+				for pi < peers.Len() {
+					let ep = peers[pi]
+					if ep != target {
+						match probe(ep) {
+							.Ok(doc) => {
+								_ = topology.ApplyHello(ep.Addr(), doc, 1)
+							}
+							.Err(pe) => {
+								topology.MarkServerFailure(ep.Addr(), pe)
+							}
+						}
+					}
+					pi += 1
+				}
+			}
+		}
+		attempt += 1
+	}
+
+	.Err(lastErr)
+}

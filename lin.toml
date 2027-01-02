@@ -1,6 +1,6 @@
 [package]
 name = "mongo"
-version = "0.1.5"
+version = "0.1.6"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin MongoDB 8.0+ wire protocol driver with TLS 1.3, replica set topology discovery & primary failover, BSON codec, SCRAM-SHA-256 auth, connection pooling, CRUD, bulk writes, and snapshot transactions."
